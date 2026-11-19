@@ -73,8 +73,9 @@ static uint32_t loadBe32 (const uint8_t *at)
 
 // Issue the UPIU already placed in the slot's command descriptor through its request list entry. `direction` is
 // the UTRD data direction (0 none, 1 from host, 2 to host). Direction 1 is reachable only through hostWrite4k, which
-// confines it to the persistent store window. Returns the overall command status
-// (0 = completed) in *ocs. Timeout/fatal status quarantines the allocation. Commands of different slots run concurrently:
+// confines it to the persistent store window, and through SECURITY PROTOCOL OUT to the RPMB well-known LU (hostRpmbTransfer).
+// Returns the overall command status (0 = completed) in *ocs. Timeout/fatal status quarantines the allocation, unless `quarantine`
+// is false (the RPMB commands): then these failures only return their status. Commands of different slots run concurrently:
 // each touches only its own entry, descriptor and data area, and rings only its own doorbell bit (writing 0 bits has no effect).
 // hostSubmit's halves: hostIssue rings the doorbell (*deadline: when the command times out); hostAwait polls for its completion.
 // One caller may have commands of several slots outstanding between them.
@@ -93,7 +94,8 @@ static volatile uint64_t gSlotIssuedAt[kSlots] = {};
 static volatile uint8_t gSlotOpcode[kSlots] = {};
 
 static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
-                           uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr)
+                           uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr,
+                           bool quarantine = true)
 {
   *ocs = 15;
   if (prds > kMaxPrds || (prds && !buffer)) return kIOReturnBadArgument;
@@ -101,13 +103,17 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
       (dataBytes ? (direction != 1 && direction != 2) : direction != 0)) return kIOReturnBadArgument;
   if (gHost.poisoned) return kIOReturnNotReady;
   if (read32 (gHost.hc, 0x58) & slot.bit) {
-    gHost.poisoned = true;
-    gHost.ready = false;
+    if (quarantine) {
+      gHost.poisoned = true;
+      gHost.ready = false;
+    }
     return recordTransport (kIOReturnBusy, *ocs);
   }
   if (read32 (gHost.hc, 0x20) & kUfsFatalStatus) {
-    gHost.poisoned = true;
-    gHost.ready = false;
+    if (quarantine) {
+      gHost.poisoned = true;
+      gHost.ready = false;
+    }
     return recordTransport (kIOReturnIOError, *ocs);
   }
   gRootDiagnostic.command++;
@@ -164,8 +170,10 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
 // not change the data of a write (1), which was cleaned to memory before the doorbell, so its cache lines need nothing (Linux's
 // arch_sync_dma_for_cpu returns at once for DMA_TO_DEVICE). An invalidate there would also drop a line a CPU wrote to the caller's
 // page while the command ran.
+// With `quarantine` false (the RPMB commands) a command that does not complete only returns its status; it stays in gOutstanding,
+// which tells the caller that the controller may still own the slot.
 static IOReturn hostAwait (const UfsSlot &slot, uint32_t dataBytes, uint64_t deadline, uint32_t *ocs, const void *buffer = nullptr,
-                           unsigned direction = 2)
+                           unsigned direction = 2, bool quarantine = true)
 {
   HardwareTransferPort port = { slot, deadline, 0 };
   UfsTransferPoll state;
@@ -182,8 +190,10 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t dataBytes, uint64_t dea
   if (end != UfsTransferEnd::Completed) {
     // No cancel/reset/retry: the controller may still own the buffer, even
     // with DB=0. Keep it allocated and prohibit all subsequent CPU writes.
-    gHost.poisoned = true;
-    gHost.ready = false;
+    if (quarantine) {
+      gHost.poisoned = true;
+      gHost.ready = false;
+    }
     return recordTransport (end == UfsTransferEnd::Timeout ? kIOReturnTimeout : kIOReturnIOError, *ocs);
   }
   cacheInvalidate (slot.ucd, kPrdtOffset);
@@ -199,19 +209,24 @@ static IOReturn hostSubmit (const UfsSlot &slot, uint32_t direction, uint32_t da
   return result != kIOReturnSuccess ? result : hostAwait (slot, dataBytes, deadline, ocs, nullptr, direction);
 }
 
-static bool hostClearUcd (const UfsSlot &slot)
+// `quarantine` as in hostIssue.
+static bool hostClearUcd (const UfsSlot &slot, bool quarantine = true)
 {
   if (gHost.poisoned) return false;
   // Check before touching the command/response area, not just before ringing.
   if (read32 (gHost.hc, 0x58) & slot.bit) {
-    gHost.poisoned = true;
-    gHost.ready = false;
+    if (quarantine) {
+      gHost.poisoned = true;
+      gHost.ready = false;
+    }
     recordTransport (kIOReturnBusy, 15);
     return false;
   }
   if (read32 (gHost.hc, 0x20) & kUfsFatalStatus) {
-    gHost.poisoned = true;
-    gHost.ready = false;
+    if (quarantine) {
+      gHost.poisoned = true;
+      gHost.ready = false;
+    }
     recordTransport (kIOReturnIOError, 15);
     return false;
   }
@@ -262,17 +277,18 @@ static IOReturn hostNop (void)
 }
 
 // Run a SCSI command. direction 0: no data, 1: host -> device from the DMA data area (already filled by the caller), 2: device
-// -> host into the DMA data area. Callers other than hostWrite4k never pass direction 1.
+// -> host into the DMA data area. Only hostWrite4k and the RPMB SECURITY PROTOCOL OUT pass direction 1.
 // The task tag is the slot's request list entry, unique among the commands in flight. hostScsiIssue builds and rings the command,
-// hostScsiAwait waits for it and checks its response; hostScsiDir runs both.
+// hostScsiAwait waits for it and checks its response; hostScsiDir runs both. `quarantine` as in hostIssue.
 static IOReturn hostScsiIssue (const UfsSlot &slot, uint8_t lun, const uint8_t *cdb, unsigned cdbLength, unsigned direction,
                                uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline, uint32_t *scsiStatus,
-                               const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr)
+                               const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr,
+                               bool quarantine = true)
 {
   *scsiStatus = 0xffff;
   if (!cdb || !cdbLength || cdbLength > 16 || dataBytes > (prds ? kXferMax : kDataMax) || direction > 2 ||
       (dataBytes & 3) || (dataBytes ? !direction : direction)) return kIOReturnBadArgument;
-  if (!hostClearUcd (slot)) return kIOReturnNotReady;
+  if (!hostClearUcd (slot, quarantine)) return kIOReturnNotReady;
   uint8_t *ucd = slot.ucd;
   const uint8_t tag = static_cast<uint8_t> (slot.entry);
   ucd[0] = 0x01;                      // COMMAND UPIU
@@ -284,7 +300,7 @@ static IOReturn hostScsiIssue (const UfsSlot &slot, uint8_t lun, const uint8_t *
     ucd[16 + index] = cdb[index];
   }
   uint32_t ocs = 0xf;
-  return hostIssue (slot, direction ? direction : 0U, dataBytes, timeoutUs, deadline, &ocs, prd, prds, buffer);
+  return hostIssue (slot, direction ? direction : 0U, dataBytes, timeoutUs, deadline, &ocs, prd, prds, buffer, quarantine);
 }
 
 static IOReturn hostScsiAwait (const UfsSlot &slot, uint8_t lun, uint32_t dataBytes, uint64_t deadline, uint32_t *scsiStatus,
@@ -653,6 +669,191 @@ static IOReturn hostRpmbScsi (const uint8_t *cdb, uint32_t cdbLen, unsigned dire
   if (scsiStatus) *scsiStatus = scsi;
   if (status == kIOReturnSuccess && direction == 2 && bytes) memcpy (buf, slot.data, bytes);
   hostSlotGive (slot, pooled);
+  return status;
+}
+
+// ---- RPMB well-known LU ---------------------------------------------------------------------------------------------
+// The devauth listener relays RPMB frames between the secure world and LU 0xC4, as librpmbservice's rpmb_ufs.c does through Linux's
+// UFS BSG nodes. An RPMB failure may fail only authentication, never block I/O, so these commands and descriptor queries have their
+// own response checks: a bad response, a short transfer, a bad sense length, a SCSI status or a timeout only returns an error.
+// Nothing here quarantines the host, and no REQUEST SENSE is sent. A quarantined, not ready or panicking host is refused before any
+// register or DMA access.
+// Calls run one at a time (gRpmbState 1; a concurrent call gets kIOReturnBusy), each on a pooled slot. A command not seen complete may
+// leave its slot with the controller: that slot stays out of the pool for good and RPMB stays off (gRpmbState 2), so the pool loses at
+// most one slot. RPMB therefore needs at least two pooled slots (gSlotCount >= 3: the last slot is the panic path's).
+static constexpr uint8_t kRpmbLun = 0xc4;
+static constexpr uint32_t kRpmbTimeoutUs = 2000000;
+static constexpr uint8_t kRpmbDescriptorMax = 255;   // READ DESCRIPTOR length asked for (Linux's QUERY_DESC_MAX_SIZE)
+static volatile uint32_t gRpmbState = 0;             // 0 idle, 1 a call runs, 2 off: a slot is held
+
+// hostResponseHeader's checks without its quarantine: 0, or its protocol code.
+static uint32_t rpmbHeaderFault (const uint8_t *rsp, uint8_t type, uint8_t lun, uint8_t tag)
+{
+  if (rsp[0] != type) return 1;
+  if (rsp[3] != tag) return 2;
+  if (rsp[2] != lun) return 3;
+  if (rsp[8] || ((unsigned (rsp[10]) << 8) | rsp[11]) > 512 - 32) return 4;
+  return 0;
+}
+
+// hostProtocolError's record without its quarantine. Code 8 (RPMB only): a descriptor shorter than the field read or of another IDN,
+// or no RPMB size or reliable write size.
+static IOReturn rpmbReject (uint32_t reason)
+{
+  gRootDiagnostic.protocol = reason;
+  return recordTransport (kIOReturnIOError, gRootDiagnostic.ocs);
+}
+
+// QUERY READ DESCRIPTOR of (idn, index). On success *desc points at the descriptor in the slot's response area, valid until the slot's
+// next command, with at least `need` bytes by both the data segment length and its bLength.
+static IOReturn rpmbDescriptor (const UfsSlot &slot, uint8_t idn, uint8_t index, unsigned need, const uint8_t **desc)
+{
+  if (!hostClearUcd (slot, false)) return kIOReturnNotReady;
+  uint8_t *ucd = slot.ucd;
+  const uint8_t tag = static_cast<uint8_t> (slot.entry);
+  ucd[0] = 0x16;                      // QUERY REQUEST
+  ucd[3] = tag;
+  ucd[5] = 0x01;                      // standard read request
+  ucd[12] = 0x01;                     // READ DESCRIPTOR
+  ucd[13] = idn;
+  ucd[14] = index;
+  ucd[19] = kRpmbDescriptorMax;       // LENGTH (big endian; byte 18 stays 0)
+  uint64_t deadline = 0;
+  uint32_t ocs = 0xf;
+  IOReturn status = hostIssue (slot, 0, 0, kRpmbTimeoutUs, &deadline, &ocs, nullptr, 0, nullptr, false);
+  if (status == kIOReturnSuccess) status = hostAwait (slot, 0, deadline, &ocs, nullptr, 0, false);
+  if (status != kIOReturnSuccess) return status;
+  const uint8_t *rsp = ucd + kRspOffset;
+  if (uint32_t reason = rpmbHeaderFault (rsp, 0x36, 0, tag)) return rpmbReject (reason);
+  if (rsp[12] != 0x01 || rsp[13] != idn || rsp[14] != index || rsp[15]) return rpmbReject (5);
+  if (rsp[6]) {                       // query response code: the device refused the read
+    gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnError);
+    return kIOReturnError;
+  }
+  const unsigned length = (unsigned (rsp[10]) << 8) | rsp[11];
+  if (length < need || length > kRpmbDescriptorMax || rsp[32] < need || rsp[33] != idn) return rpmbReject (8);
+  *desc = rsp + 32;
+  return kIOReturnSuccess;
+}
+
+// One SCSI command to the RPMB LU, checked as hostScsiAwait checks but without its quarantine. 0 on GOOD; kIOReturnNotReady for any
+// other status, with *attention set for CHECK CONDITION with sense key UNIT ATTENTION; else the issue's, wait's or check's error.
+static IOReturn rpmbScsi (const UfsSlot &slot, const uint8_t *cdb, unsigned cdbLength, unsigned direction, uint32_t dataBytes,
+                          bool *attention)
+{
+  *attention = false;
+  uint64_t deadline = 0;
+  uint32_t scsi = 0xffff, ocs = 0xf;
+  IOReturn status = hostScsiIssue (slot, kRpmbLun, cdb, cdbLength, direction, dataBytes, kRpmbTimeoutUs, &deadline, &scsi,
+                                   nullptr, 0, nullptr, false);
+  if (status == kIOReturnSuccess) status = hostAwait (slot, dataBytes, deadline, &ocs, nullptr, direction, false);
+  if (status != kIOReturnSuccess) return status;
+  const uint8_t *rsp = slot.ucd + kRspOffset;
+  if (uint32_t reason = rpmbHeaderFault (rsp, 0x21, kRpmbLun, static_cast<uint8_t> (slot.entry))) return rpmbReject (reason);
+  scsi = (uint32_t (rsp[6]) << 8) | rsp[7];
+  gRootDiagnostic.scsi = scsi;
+  gRootDiagnostic.residual = loadBe32 (rsp + 12);
+  unsigned key = 0;
+  const unsigned length = (unsigned (rsp[10]) << 8) | rsp[11];
+  if (length) {
+    const unsigned senseLength = (unsigned (rsp[32]) << 8) | rsp[33];
+    if (length < 2 || senseLength > length - 2) return rpmbReject (4);
+    const uint8_t *sense = rsp + 34;
+    if (senseLength >= 14 && ((sense[0] & 0x7f) == 0x70 || (sense[0] & 0x7f) == 0x71)) {
+      key = static_cast<unsigned> (sense[2] & 15);
+      gRootDiagnostic.sense = (uint32_t (key) << 16) | (uint32_t (sense[12]) << 8) | sense[13];
+    } else if (senseLength >= 4 && ((sense[0] & 0x7f) == 0x72 || (sense[0] & 0x7f) == 0x73)) {
+      key = static_cast<unsigned> (sense[1] & 15);
+      gRootDiagnostic.sense = (uint32_t (key) << 16) | (uint32_t (sense[2]) << 8) | sense[3];
+    }
+  }
+  if (!scsi && ((rsp[1] & 0x60) || gRootDiagnostic.residual)) return rpmbReject (6);
+  if (!scsi) return kIOReturnSuccess;
+  *attention = scsi == 0x02 && key == 6;
+  gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnNotReady);
+  return kIOReturnNotReady;
+}
+
+static IOReturn rpmbBegin (void)
+{
+  if (gHost.poisoned || !gHost.ready || gHostPanic || gSlotCount < 3) return kIOReturnNotReady;
+  uint32_t idle = 0;
+  if (!__atomic_compare_exchange_n (&gRpmbState, &idle, 1U, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    return idle == 2 ? kIOReturnNotReady : kIOReturnBusy;
+  }
+  return kIOReturnSuccess;
+}
+
+// The slot goes back to the pool unless the controller may still own it: its last command was not seen complete, or its doorbell
+// bit is set.
+static void rpmbEnd (const UfsSlot &slot, bool pooled)
+{
+  const bool held = (__atomic_load_n (&gOutstanding, __ATOMIC_ACQUIRE) & slot.bit) || (read32 (gHost.hc, 0x58) & slot.bit);
+  if (!held) hostSlotGive (slot, pooled);
+  __atomic_store_n (&gRpmbState, held ? 2U : 0U, __ATOMIC_RELEASE);
+}
+
+// The RPMB size in 512-byte sectors and bRPMB_ReadWriteSize (frames per SECURITY PROTOCOL command), as rpmb_ufs.c reads them: Device
+// descriptor wSpecVersion (bytes 16-17), Geometry descriptor byte 23, RPMB unit descriptor. Before UFS 3.0 the size is the unit's
+// qLogicalBlockCount (bytes 11-18) of 256-byte blocks, halved; from 3.0 on, region 0's bRPMBRegion0Size (byte 19) in 128 KiB units.
+// Then up to three TEST UNIT READY to the LU, to clear the unit attention a power-on or reset leaves (rpmb_ufs.c sends REQUEST SENSE).
+static IOReturn hostRpmbInfo (uint32_t *sectors512, uint32_t *relWrCount)
+{
+  if (!sectors512 || !relWrCount) return kIOReturnBadArgument;
+  IOReturn status = rpmbBegin ();
+  if (status != kIOReturnSuccess) return status;
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  const uint8_t *desc = nullptr;
+  uint32_t spec = 0, rel = 0;
+  uint64_t sectors = 0;
+  status = rpmbDescriptor (slot, 0x00, 0, 18, &desc);
+  if (status == kIOReturnSuccess) {
+    spec = (uint32_t (desc[16]) << 8) | desc[17];
+    status = rpmbDescriptor (slot, 0x07, 0, 24, &desc);
+  }
+  if (status == kIOReturnSuccess) {
+    rel = desc[23];
+    status = rpmbDescriptor (slot, 0x02, kRpmbLun, spec < 0x300 ? 19 : 20, &desc);
+  }
+  if (status == kIOReturnSuccess) {
+    sectors = spec < 0x300 ? ((uint64_t (loadBe32 (desc + 11)) << 32) | loadBe32 (desc + 15)) / 2 : uint64_t (desc[19]) * 256;
+    if (!rel || !sectors || sectors > 0xffffffffULL) status = rpmbReject (8);
+  }
+  if (status == kIOReturnSuccess) {
+    const uint8_t tur[6] = {};
+    bool attention = true;
+    for (unsigned attempt = 0; attempt < 3 && attention; ++attempt) status = rpmbScsi (slot, tur, 6, 0, 0, &attention);
+  }
+  if (status == kIOReturnSuccess) {
+    *sectors512 = static_cast<uint32_t> (sectors);
+    *relWrCount = rel;
+  }
+  rpmbEnd (slot, pooled);
+  return status;
+}
+
+// SECURITY PROTOCOL OUT (toDevice, 0xB5) or IN (0xA2) of `frames` 512-byte RPMB frames, protocol 0xEC, protocol specific 0x0001,
+// through the slot's data area: buf is only read for OUT, written only after a successful IN, and may be unaligned. A UNIT ATTENTION
+// is retried once.
+static IOReturn hostRpmbTransfer (bool toDevice, void *buf, uint32_t frames)
+{
+  if (!buf || frames < 1 || frames > kDataMax / 512) return kIOReturnBadArgument;
+  IOReturn status = rpmbBegin ();
+  if (status != kIOReturnSuccess) return status;
+  bool pooled;
+  const UfsSlot slot = hostSlotTake (&pooled);
+  const uint32_t bytes = frames * 512;
+  if (toDevice) memcpy (slot.data, buf, bytes);
+  const uint8_t cdb[12] = { static_cast<uint8_t> (toDevice ? 0xb5 : 0xa2), 0xec, 0x00, 0x01, 0, 0, uint8_t (bytes >> 24),
+                            uint8_t (bytes >> 16), uint8_t (bytes >> 8), uint8_t (bytes), 0, 0 };
+  bool attention = false;
+  for (unsigned attempt = 0; attempt < 2; ++attempt) {
+    status = rpmbScsi (slot, cdb, 12, toDevice ? 1U : 2U, bytes, &attention);
+    if (!attention) break;
+  }
+  if (status == kIOReturnSuccess && !toDevice) memcpy (buf, slot.data, bytes);
+  rpmbEnd (slot, pooled);
   return status;
 }
 

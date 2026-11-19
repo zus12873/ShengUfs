@@ -6,8 +6,18 @@
 #include <string>
 #include <vector>
 enum class Fault { None, Empty, Type, Tag, Lun, Query, Residual, Underflow,
-  Oversize, SenseLength, CheckCondition, Timeout, Fatal, Stop, Start, HighBase, Busy, TaskSetFull };
+  Oversize, SenseLength, CheckCondition, Timeout, Fatal, Stop, Start, HighBase, Busy, TaskSetFull, UnitAttention };
 static unsigned busyLeft;      // Busy/TaskSetFull: commands answered with that status before the device accepts again
+static unsigned attentionLeft; // UnitAttention: SCSI commands answered with CHECK CONDITION, UNIT ATTENTION before GOOD again
+// The RPMB well-known LU (0xC4): the last SECURITY PROTOCOL OUT and IN as the device saw them (CDB, UPIU flags, expected length), the
+// frames it was sent and those it returns, its TEST UNIT READY commands, every SCSI opcode rung, and the descriptors QUERY READ
+// DESCRIPTOR returns (Device 0x00, Geometry 0x07, RPMB unit 0x02 index 0xC4) with the (IDN, index) of each query.
+struct RpmbSeen { uint8_t cdb[12]; uint8_t flags; uint32_t expected; };
+static RpmbSeen rpmbOutSeen, rpmbInSeen;
+static std::vector<uint8_t> rpmbOut, rpmbIn, opcodes;
+static unsigned rpmbTur;
+static std::vector<uint8_t> descriptors[3];
+static std::vector<std::pair<uint8_t,uint8_t>> queried;
 static unsigned lastSlot;      // the slot of the last command rung
 static std::vector<uint8_t> written;   // the data of the last WRITE(10)
 static Fault fault;
@@ -44,16 +54,38 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
       if (cmd[0]==1) assert(cmd[3]==entry);            // SCSI task tag: the request list entry
       assert(gSlotOpcode[slot]==cmd[cmd[0]==1?16:12]);   // the log's record of the command in flight
       std::fill(rsp,rsp+512,0);
+      uint8_t *data=device.data()+ufsSlotDataOffset(slot);
+      if (cmd[0]==1) opcodes.push_back(cmd[16]);
       if (cmd[0]==1 && cmd[16]==0x2a) {                 // WRITE(10): keep what the data area held
         const uint32_t n=uint32_t(cmd[23])<<8|cmd[24];
         written.assign(device.data()+ufsSlotDataOffset(slot),device.data()+ufsSlotDataOffset(slot)+n*4096);
       }
-      if (!(cmd[0]==1 && cmd[16]==0x2a)) memset(device.data()+ufsSlotDataOffset(slot),0x7b+slot,kDataMax);   // a write leaves its buffer
+      if (cmd[0]==1 && cmd[16]==0xb5) {                 // SECURITY PROTOCOL OUT: keep the frames the data area held
+        assert(cmd[2]==0xc4);
+        memcpy(rpmbOutSeen.cdb,cmd+16,12); rpmbOutSeen.flags=cmd[1]; rpmbOutSeen.expected=loadBe32(cmd+12);
+        rpmbOut.assign(data,data+loadBe32(cmd+22));
+      }
+      if (cmd[0]==1 && cmd[16]==0x00 && cmd[2]==0xc4) ++rpmbTur;
+      if (!(cmd[0]==1 && (cmd[16]==0x2a || cmd[16]==0xb5))) memset(data,0x7b+slot,kDataMax);   // a write leaves its buffer
+      if (cmd[0]==1 && cmd[16]==0xa2) {                 // SECURITY PROTOCOL IN: return the frames the device holds
+        assert(cmd[2]==0xc4);
+        memcpy(rpmbInSeen.cdb,cmd+16,12); rpmbInSeen.flags=cmd[1]; rpmbInSeen.expected=loadBe32(cmd+12);
+        memcpy(data,rpmbIn.data(),std::min<size_t>(rpmbIn.size(),loadBe32(cmd+22)));
+      }
       *reinterpret_cast<uint32_t *>(device.data()+ufsSlotUtrdOffset(slot)+8)=0;
       if (fault==Fault::Empty) return 0;
       memcpy(rsp,cmd,32); rsp[0]=cmd[0]+0x20; rsp[1]=0;
       if (cmd[0]==1) putBe32(rsp+12,0);
       if (cmd[0]==0x16) putBe32(rsp+20,0x11);
+      if (cmd[0]==0x16 && cmd[12]==0x01) {             // READ DESCRIPTOR: the descriptor in the data segment, up to LENGTH bytes
+        assert(cmd[5]==0x01 && !cmd[10] && !cmd[11]);
+        queried.emplace_back(cmd[13],cmd[14]);
+        const int which=cmd[13]==0x00 ? 0 : cmd[13]==0x07 ? 1 : cmd[13]==0x02 && cmd[14]==0xc4 ? 2 : -1;
+        assert(which>=0);
+        const std::vector<uint8_t> &d=descriptors[which];
+        const unsigned n=std::min<unsigned>(unsigned(d.size()),unsigned(cmd[18])<<8|cmd[19]);
+        memcpy(rsp+32,d.data(),n); rsp[10]=uint8_t(n>>8); rsp[11]=uint8_t(n);
+      }
       if (fault==Fault::Type) rsp[0]=0x3f;
       if (fault==Fault::Tag) ++rsp[3];
       if (fault==Fault::Lun) ++rsp[2];
@@ -66,6 +98,9 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
       if (fault==Fault::CheckCondition) {
         rsp[7]=2; rsp[11]=20; rsp[33]=18; rsp[34]=0x70;
         rsp[36]=6; rsp[46]=0x29; rsp[47]=0;
+      }
+      if (fault==Fault::UnitAttention && attentionLeft && cmd[0]==1) {
+        --attentionLeft; rsp[7]=2; rsp[11]=20; rsp[33]=18; rsp[34]=0x70; rsp[36]=6; rsp[46]=0x29; rsp[47]=0;
       }
     }
   }
@@ -83,8 +118,16 @@ static void reset(Fault f=Fault::None)
 {
   fault=f; device.fill(0); registers.fill(0); now=0; writes=releases=0; released=false; dataAcquired=false;
   registers[0x34/4]=1; registers[0x30/4]=15; registers[0x60/4]=1;
+  attentionLeft=0; rpmbTur=0; rpmbOutSeen=rpmbInSeen=RpmbSeen{};
+  rpmbOut.clear(); rpmbIn.clear(); opcodes.clear(); queried.clear();
+  // UFS 3.1, bRPMB_ReadWriteSize 2, RPMB region 0 of 0x40 * 128 KiB.
+  descriptors[0].assign(0x59,0); descriptors[0][0]=0x59; descriptors[0][1]=0x00; descriptors[0][16]=0x03; descriptors[0][17]=0x10;
+  descriptors[1].assign(0x57,0); descriptors[1][0]=0x57; descriptors[1][1]=0x07; descriptors[1][23]=2;
+  descriptors[2].assign(0x2d,0); descriptors[2][0]=0x2d; descriptors[2][1]=0x02; descriptors[2][2]=0xc4; descriptors[2][19]=0x40;
   ufs_test_reset(io,0x8cb5e9000);
 }
+static bool noRequestSense() { return std::find(opcodes.begin(),opcodes.end(),0x03)==opcodes.end(); }
+static constexpr uint32_t kPool=(1U<<(kRegionSlots-1))-1;   // the free pool of the host model's slots
 static void assertQuarantined()
 {
   assert(ufs_test_poisoned());
@@ -172,6 +215,97 @@ int main()
   reset(); ufs_test_slots(1); assert(ufs_test_slot_count()==1 && ufs_test_free_slots()==1);
   assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0 && ufs_test_free_slots()==1);
   ufs_test_panic(); assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0);
+  // RPMB (well-known LU 0xC4): descriptors, frames, the unit attention retry, and failures that never quarantine the host.
+  {
+    uint32_t sectors=0, rel=0;
+    reset(); assert(ufs_test_rpmb_info(&sectors,&rel)==0 && sectors==0x4000 && rel==2 && rpmbTur==1);   // region 0: 0x40 * 256
+    assert((queried==std::vector<std::pair<uint8_t,uint8_t>>{{0x00,0},{0x07,0},{0x02,0xc4}}));
+    assert(noRequestSense() && ufs_test_free_slots()==kPool && !ufs_test_poisoned());
+    // Before UFS 3.0: qLogicalBlockCount of 256-byte blocks, halved.
+    reset(); descriptors[0][16]=0x02; descriptors[0][17]=0x10; descriptors[2][19]=0; descriptors[2][17]=0x80;
+    assert(ufs_test_rpmb_info(&sectors,&rel)==0 && sectors==0x4000 && rel==2);
+    // A power-on unit attention: TEST UNIT READY up to three times.
+    reset(Fault::UnitAttention); attentionLeft=2; assert(ufs_test_rpmb_info(&sectors,&rel)==0 && rpmbTur==3);
+    reset(Fault::UnitAttention); attentionLeft=3; sectors=rel=0xabcd;
+    assert(ufs_test_rpmb_info(&sectors,&rel)==kIOReturnNotReady && rpmbTur==3 && sectors==0xabcd && rel==0xabcd);
+    assert(!ufs_test_poisoned() && noRequestSense() && ufs_test_free_slots()==kPool);
+    // A descriptor shorter than the field read, of another IDN, or with no reliable write size.
+    reset(); descriptors[2].resize(19); descriptors[2][0]=19; assert(ufs_test_rpmb_info(&sectors,&rel)!=0 && rpmbTur==0);
+    reset(); descriptors[1][1]=0x08; assert(ufs_test_rpmb_info(&sectors,&rel)!=0 && !ufs_test_poisoned());
+    reset(); descriptors[1][23]=0; assert(ufs_test_rpmb_info(&sectors,&rel)!=0 && !ufs_test_poisoned());
+    assert(sectors==0xabcd && rel==0xabcd && ufs_test_free_slots()==kPool && ufs_test_read(0,1,32,out.data())==0);
+    for (Fault f: {Fault::Empty,Fault::Type,Fault::Tag,Fault::Lun,Fault::Query,Fault::Oversize,Fault::Timeout}) {
+      reset(f); assert(ufs_test_rpmb_info(&sectors,&rel)!=0 && sectors==0xabcd && !ufs_test_poisoned() && gHost.ready);
+      fault=Fault::None; assert(ufs_test_read(0,1,32,out.data())==0 && !ufs_test_poisoned());
+    }
+  }
+  {
+    // Two frames out from an unaligned, const caller buffer (only read), then two back into an unaligned buffer.
+    reset(); std::vector<uint8_t> frames(1025), back(1025,0xa5);
+    for (size_t i=0;i<frames.size();++i) frames[i]=uint8_t(i*7+1);
+    const std::vector<uint8_t> sent(frames);
+    const uint8_t *source=frames.data()+1;
+    assert(ufs_test_rpmb_transfer(1,const_cast<uint8_t *>(source),2)==0);
+    assert(rpmbOut==std::vector<uint8_t>(frames.begin()+1,frames.end()) && frames==sent);
+    const uint8_t spo[12]={0xb5,0xec,0x00,0x01,0,0,0x00,0x00,0x04,0x00,0,0}, spi[12]={0xa2,0xec,0x00,0x01,0,0,0x00,0x00,0x04,0x00,0,0};
+    assert(!memcmp(rpmbOutSeen.cdb,spo,12) && rpmbOutSeen.flags==0x20 && rpmbOutSeen.expected==1024);
+    rpmbIn.resize(1024); for (size_t i=0;i<rpmbIn.size();++i) rpmbIn[i]=uint8_t(i*13+5);
+    assert(ufs_test_rpmb_transfer(0,back.data()+1,2)==0);
+    assert(back[0]==0xa5 && std::equal(rpmbIn.begin(),rpmbIn.end(),back.begin()+1));
+    assert(!memcmp(rpmbInSeen.cdb,spi,12) && rpmbInSeen.flags==0x40 && rpmbInSeen.expected==1024);
+    assert((opcodes==std::vector<uint8_t>{0xb5,0xa2}) && ufs_test_free_slots()==kPool);
+    // 1 to kDataMax / 512 frames; anything else is refused before the controller is touched.
+    assert(ufs_test_rpmb_transfer(1,frames.data(),0)==kIOReturnBadArgument);
+    assert(ufs_test_rpmb_transfer(0,back.data(),kDataMax/512+1)==kIOReturnBadArgument);
+    const unsigned before=writes; assert(ufs_test_rpmb_transfer(1,nullptr,1)==kIOReturnBadArgument && writes==before);
+    std::vector<uint8_t> most(kDataMax,0x3c); assert(ufs_test_rpmb_transfer(1,most.data(),kDataMax/512)==0 && rpmbOut==most);
+    // One call at a time.
+    const unsigned idle=writes;
+    gRpmbState=1; assert(ufs_test_rpmb_transfer(1,frames.data(),1)==kIOReturnBusy && writes==idle); gRpmbState=0;
+  }
+  {
+    // UNIT ATTENTION is retried once.
+    std::vector<uint8_t> frame(512,0x42), back(512,0xa5);
+    reset(Fault::UnitAttention); attentionLeft=1;
+    assert(ufs_test_rpmb_transfer(1,frame.data(),1)==0 && rpmbOut==frame && (opcodes==std::vector<uint8_t>{0xb5,0xb5}));
+    reset(Fault::UnitAttention); attentionLeft=1; rpmbIn.assign(512,0x24);
+    assert(ufs_test_rpmb_transfer(0,back.data(),1)==0 && back==rpmbIn && (opcodes==std::vector<uint8_t>{0xa2,0xa2}));
+    reset(Fault::UnitAttention); attentionLeft=2; back.assign(512,0xa5);
+    assert(ufs_test_rpmb_transfer(0,back.data(),1)==kIOReturnNotReady && (opcodes==std::vector<uint8_t>{0xa2,0xa2}));
+    assert(back==std::vector<uint8_t>(512,0xa5) && !ufs_test_poisoned() && ufs_test_free_slots()==kPool);
+  }
+  for (Fault f: {Fault::CheckCondition,Fault::Residual,Fault::Tag,Fault::SenseLength,Fault::Timeout,
+                 Fault::Empty,Fault::Type,Fault::Lun,Fault::Underflow,Fault::Oversize}) {
+    for (int toDevice: {1,0}) {
+      reset(f); std::vector<uint8_t> frames(1024,0x5a), back(1024,0xa5); rpmbIn.assign(1024,0x11);
+      assert(ufs_test_rpmb_transfer(toDevice,toDevice ? frames.data() : back.data(),2)!=0);
+      assert(!ufs_test_poisoned() && gHost.ready && noRequestSense());
+      assert(std::all_of(back.begin(),back.end(),[](uint8_t x){return x==0xa5;}));   // nothing copied back
+      fault=Fault::None; assert(ufs_test_read(0,1,32,out.data())==0 && !ufs_test_poisoned());
+      if (f==Fault::Timeout) {
+        // A command not seen complete keeps its slot out of the pool and turns RPMB off: the pool loses at most that slot.
+        assert(ufs_test_free_slots()==kPool-1);
+        const unsigned before=writes; assert(ufs_test_rpmb_transfer(1,frames.data(),2)==kIOReturnNotReady && writes==before);
+      } else {
+        assert(ufs_test_free_slots()==kPool);
+      }
+    }
+  }
+  {
+    // Refused without touching the controller: quarantined, not ready, in a panic, or fewer than two pooled slots.
+    std::vector<uint8_t> frame(512,0x42); uint32_t sectors=0, rel=0;
+    reset(Fault::Timeout); assert(ufs_test_read(0,1,1,out.data())!=0 && ufs_test_poisoned());
+    const unsigned oldWrites=writes, oldReleases=releases;
+    assert(ufs_test_rpmb_transfer(1,frame.data(),1)==kIOReturnNotReady && ufs_test_rpmb_info(&sectors,&rel)==kIOReturnNotReady);
+    assert(writes==oldWrites && releases==oldReleases);
+    reset(); gHost.ready=false; assert(ufs_test_rpmb_transfer(1,frame.data(),1)==kIOReturnNotReady && writes==0);
+    reset(); ufs_test_panic(); assert(ufs_test_rpmb_transfer(1,frame.data(),1)==kIOReturnNotReady && writes==0);
+    for (unsigned count: {1U,2U}) {
+      reset(); ufs_test_slots(count); assert(ufs_test_rpmb_transfer(1,frame.data(),1)==kIOReturnNotReady && writes==0);
+    }
+    reset(); ufs_test_slots(3); assert(ufs_test_rpmb_transfer(1,frame.data(),1)==0 && ufs_test_free_slots()==3);
+  }
   puts("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
-  puts("PASS: actual command/queue path; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal and full-width DMA");
+  puts("PASS: actual command/queue path; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal and full-width DMA;"
+       " RPMB descriptors, frames and unit attention retry, whose failures never quarantine the host");
 }

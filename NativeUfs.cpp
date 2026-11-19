@@ -1859,6 +1859,22 @@ extern "C" void native_ufs_slot_stats (uint32_t *slots, uint32_t *peak, uint64_t
   *slots = gSlotCount; *peak = gSlotsPeak; *waits = gSlotWaits;
 }
 
+// ---- RPMB well-known LU (kernel internal) --------------------------------------------------------------------------
+// For the devauth listener (ShengDevauthProbe.cpp, weak_import): RPMB frames relayed between the secure world and LU 0xC4
+// (RootCommands.h). 0 or an IOReturn; a failure only fails the caller and never quarantines the host. Calls run one at a time.
+// The RPMB size in 512-byte sectors and bRPMB_ReadWriteSize; clears the LU's unit attention.
+extern "C" int native_ufs_rpmb_info (uint32_t *sectors512, uint32_t *rel_wr_count)
+{
+  return hostRpmbInfo (sectors512, rel_wr_count);
+}
+
+// to_device 1: SECURITY PROTOCOL OUT of `frames` frames from buf (only read); 0: SECURITY PROTOCOL IN into buf. 1 <= frames <=
+// kDataMax / 512.
+extern "C" int native_ufs_rpmb_transfer (int to_device, void *buf, uint32_t frames)
+{
+  return hostRpmbTransfer (to_device != 0, buf, frames);
+}
+
 extern "C" int native_ufs_log_sync (void)
 {
   return gLogRegionBlocks && hostSyncCache () == kIOReturnSuccess;
