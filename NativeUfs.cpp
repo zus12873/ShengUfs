@@ -1861,7 +1861,9 @@ extern "C" void native_ufs_slot_stats (uint32_t *slots, uint32_t *peak, uint64_t
 
 // ---- RPMB well-known LU (kernel internal) --------------------------------------------------------------------------
 // For the devauth listener (ShengDevauthProbe.cpp, weak_import): RPMB frames relayed between the secure world and LU 0xC4
-// (RootCommands.h). 0 or an IOReturn; a failure only fails the caller and never quarantines the host. Calls run one at a time.
+// (RootCommands.h). 0 or an IOReturn; a failure only fails the caller, and this path never quarantines the host. The exception: a
+// fatal controller status an RPMB command raises stays in IS, and the next root command quarantines the host (no host reset path).
+// BUSY and TASK SET FULL are sent again as for block I/O. One call runs at a time: a concurrent call returns kIOReturnBusy.
 // The RPMB size in 512-byte sectors and bRPMB_ReadWriteSize; clears the LU's unit attention.
 extern "C" int native_ufs_rpmb_info (uint32_t *sectors512, uint32_t *rel_wr_count)
 {

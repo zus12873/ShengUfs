@@ -215,7 +215,8 @@ int main()
   reset(); ufs_test_slots(1); assert(ufs_test_slot_count()==1 && ufs_test_free_slots()==1);
   assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0 && ufs_test_free_slots()==1);
   ufs_test_panic(); assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0);
-  // RPMB (well-known LU 0xC4): descriptors, frames, the unit attention retry, and failures that never quarantine the host.
+  // RPMB (well-known LU 0xC4): descriptors, frames, the unit attention and busy retries, and failures that never quarantine the host,
+  // except a fatal controller status, which the next root command sees.
   {
     uint32_t sectors=0, rel=0;
     reset(); assert(ufs_test_rpmb_info(&sectors,&rel)==0 && sectors==0x4000 && rel==2 && rpmbTur==1);   // region 0: 0x40 * 256
@@ -274,6 +275,44 @@ int main()
     assert(ufs_test_rpmb_transfer(0,back.data(),1)==kIOReturnNotReady && (opcodes==std::vector<uint8_t>{0xa2,0xa2}));
     assert(back==std::vector<uint8_t>(512,0xa5) && !ufs_test_poisoned() && ufs_test_free_slots()==kPool);
   }
+  {
+    // BUSY and TASK SET FULL are sent again as block I/O sends them (hostRetryable: up to kBusyRetries times, counted in gBusyRetries).
+    std::vector<uint8_t> frame(512,0x42), back(512,0xa5); uint32_t sectors=0, rel=0;
+    const uint64_t retried=gBusyRetries;
+    reset(Fault::Busy); busyLeft=3;
+    assert(ufs_test_rpmb_transfer(1,frame.data(),1)==0 && rpmbOut==frame && (opcodes==std::vector<uint8_t>{0xb5,0xb5,0xb5,0xb5}));
+    assert(gBusyRetries==retried+3);
+    reset(Fault::TaskSetFull); busyLeft=2; rpmbIn.assign(512,0x24);
+    assert(ufs_test_rpmb_transfer(0,back.data(),1)==0 && back==rpmbIn && (opcodes==std::vector<uint8_t>{0xa2,0xa2,0xa2}));
+    // The model answers each of the three descriptor queries with one of them too (a query has no SCSI status); TEST UNIT READY gets two.
+    reset(Fault::Busy); busyLeft=5; assert(ufs_test_rpmb_info(&sectors,&rel)==0 && rpmbTur==3 && sectors==0x4000 && rel==2);
+    // A device that stays busy: kBusyRetries more tries, then the status; nothing copied back, the slot given back, the host usable.
+    reset(Fault::Busy); busyLeft=1000; back.assign(512,0xa5);
+    assert(ufs_test_rpmb_transfer(0,back.data(),1)==kIOReturnNotReady && opcodes.size()==kBusyRetries+1);
+    assert(back==std::vector<uint8_t>(512,0xa5) && !ufs_test_poisoned() && ufs_test_free_slots()==kPool && gRpmbState==0);
+    fault=Fault::None; assert(ufs_test_read(0,1,32,out.data())==0 && !ufs_test_poisoned());
+  }
+  for (int toDevice: {1,0}) {
+    // A controller fatal status raised during an RPMB command: the RPMB path only returns the error and holds the slot (the controller
+    // may still own it), but the status stays in IS and the next root command quarantines the host. There is no host reset path.
+    reset(Fault::Fatal); std::vector<uint8_t> frames(512,0x5a), back(512,0xa5);
+    assert(ufs_test_rpmb_transfer(toDevice,toDevice ? frames.data() : back.data(),1)==kIOReturnIOError);
+    assert(!ufs_test_poisoned() && gHost.ready && gRpmbState==2 && ufs_test_free_slots()==kPool-1);
+    assert(back==std::vector<uint8_t>(512,0xa5));
+    const unsigned before=writes; assert(ufs_test_rpmb_transfer(1,frames.data(),1)==kIOReturnNotReady && writes==before);
+    fault=Fault::None; out.fill(0xa5);
+    assert(ufs_test_read(0,1,1,out.data())==kIOReturnNotReady && out[0]==0xa5);
+    assertQuarantined();
+  }
+  {
+    // rpmbEnd's doorbell check alone: a slot whose doorbell bit is already set is refused before its descriptor is touched, so nothing
+    // of this call is outstanding, and it is still held because the controller owns it. Block I/O goes on with the other slots.
+    uint32_t sectors=0xabcd, rel=0xabcd;
+    reset(); registers[0x58/4]=ufsSlot(0).bit;
+    assert(ufs_test_rpmb_info(&sectors,&rel)==kIOReturnNotReady && writes==0 && sectors==0xabcd);
+    assert(!ufs_test_poisoned() && gRpmbState==2 && ufs_test_free_slots()==kPool-1 && !(gOutstanding&ufsSlot(0).bit));
+    assert(ufs_test_read(0,1,32,out.data())==0 && lastSlot==1 && !ufs_test_poisoned());
+  }
   for (Fault f: {Fault::CheckCondition,Fault::Residual,Fault::Tag,Fault::SenseLength,Fault::Timeout,
                  Fault::Empty,Fault::Type,Fault::Lun,Fault::Underflow,Fault::Oversize}) {
     for (int toDevice: {1,0}) {
@@ -307,5 +346,6 @@ int main()
   }
   puts("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
   puts("PASS: actual command/queue path; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal and full-width DMA;"
-       " RPMB descriptors, frames and unit attention retry, whose failures never quarantine the host");
+       " RPMB descriptors, frames, unit attention and busy retries, whose failures never quarantine the host but a fatal status"
+       " quarantines it at the next root command");
 }

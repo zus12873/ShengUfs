@@ -70,11 +70,16 @@ RPMB unit descriptors for the RPMB size in 512-byte sectors and
 bRPMB_ReadWriteSize, then sends up to three TEST UNIT READY to LU 0xC4 to clear
 its unit attention. `transfer` sends SECURITY PROTOCOL OUT or IN (protocol
 0xEC, 0x0001) of 1 to 256 frames through a pooled slot's data area and retries a
-UNIT ATTENTION once. Their failures only return an error: no response check,
-status or timeout quarantines the host, and no REQUEST SENSE is sent. They are
-refused while the host is quarantined, not ready or in a panic, and with fewer
-than two pooled slots. Calls run one at a time. A command that does not
-complete keeps its slot out of the pool and turns RPMB off until restart.
+UNIT ATTENTION once. Both send a command answered with BUSY or TASK SET FULL
+again, as block I/O does. Their failures only return an error: no response
+check, status or timeout on this path quarantines the host, and no REQUEST
+SENSE is sent. One fault still quarantines it: a fatal controller status that
+an RPMB command raises stays in the interrupt status register, and the next
+root command sees it and quarantines the host, because the driver has no host
+reset path. They are refused while the host is quarantined, not ready or in a
+panic, and with fewer than two pooled slots. One call runs at a time; a
+concurrent call returns `kIOReturnBusy`. A command that does not complete keeps
+its slot out of the pool and turns RPMB off until restart.
 
 A window device is read-only and reports a solid state medium (`Device
 Characteristics`, `Medium Type`), which XNU reads through DKIOCISSOLIDSTATE for
@@ -130,15 +135,17 @@ A paced pause is `IODelay(2)`. XNU spins for it only on a CPU registered with
 an idle exit latency above the delay; otherwise the thread blocks on a timer,
 and `pauses` shows the cost. Every command wait ends by its deadline (1 s read,
 2 s write and RPMB, 10 s cache flush); one that runs out poisons the host,
-except an RPMB command's.
+except an RPMB command's. A fatal controller status poisons it on every path:
+after an RPMB command, at the next root command.
 
 ## Tests
 
 `tests/CompletionWait.cpp` drives the completion wait policy through the
 production poll loop. `tests/RootCommands.cpp` runs the production command code against a host model:
 per-slot entries, descriptors, tags and data, the pool, busy retries, the panic
-slot and the one-slot fallback, and the RPMB descriptors, frames and unit
-attention retry with injected faults that leave the host usable.
+slot and the one-slot fallback, and the RPMB descriptors, frames, unit
+attention and busy retries with injected faults that leave the host usable,
+plus the fatal status that quarantines it at the next root command.
 `tests/check_arm64_root_commands.py` runs it on
 QEMU's UFS controller at EL1 with real cache maintenance, including eight
 outstanding commands and a 512 KiB zero-copy read.
