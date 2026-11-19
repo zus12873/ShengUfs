@@ -58,7 +58,7 @@ void ufs_test_reset(Callback cb, uint64_t physical) {
   callback=cb; memset(memory,0,sizeof(memory));
   gHost={memory,physical,true,false,0,nullptr}; gRootDiagnostic=UfsRootDiagnostics{};
   gStoreOpen=gLogOpen=false; gStoreFirst=gStoreBlocks=gLogFirst=gLogBlocks=0;
-  hostSlotGeometryRegionA(kRegionSlots); hostSlotsInit(kRegionSlots,nullptr); gHostPanic=false; gOutstanding=0;
+  hostSlotGeometryRegionA(kRegionSlots); hostSlotsInit(kRegionSlots,nullptr); gHostPanic=false; gOutstanding=0; gRpmbState=0;
 }
 void ufs_test_slots(unsigned count) { hostSlotGeometryRegionA(count); hostSlotsInit(count,nullptr); }
 unsigned ufs_test_slot_count() { return gSlotCount; }
@@ -82,6 +82,8 @@ uint32_t ufs_test_store_open(uint64_t first,uint64_t blocks) { return hostStoreO
 uint32_t ufs_test_log_open(uint64_t first,uint64_t blocks) { return hostLogOpen(first,blocks) ? 1 : 0; }
 uint32_t ufs_test_write(uint8_t lun,uint64_t lba,uint32_t blocks,const void *src) { return hostWrite4k(lun,lba,blocks,src); }
 uint32_t ufs_test_sync() { return hostSyncCache(); }
+uint32_t ufs_test_rpmb_info(uint32_t *sectors512,uint32_t *relWrCount) { return hostRpmbInfo(sectors512,relWrCount); }
+uint32_t ufs_test_rpmb_transfer(int toDevice,void *buf,uint32_t frames) { return hostRpmbTransfer(toDevice!=0,buf,frames); }
 uint32_t ufs_test_nop() {
   return hostNop();
 }

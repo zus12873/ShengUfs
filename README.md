@@ -64,6 +64,18 @@ the command only data the device wrote is invalidated, so the source of a write
 stays as the CPU has it. A command answered with BUSY or TASK SET FULL is sent
 again after a pause. Root window reads each take their own bounce buffer.
 
+`native_ufs_rpmb_info` and `native_ufs_rpmb_transfer` (kernel internal) relay
+RPMB frames for the devauth listener. `info` reads the Device, Geometry and
+RPMB unit descriptors for the RPMB size in 512-byte sectors and
+bRPMB_ReadWriteSize, then sends up to three TEST UNIT READY to LU 0xC4 to clear
+its unit attention. `transfer` sends SECURITY PROTOCOL OUT or IN (protocol
+0xEC, 0x0001) of 1 to 256 frames through a pooled slot's data area and retries a
+UNIT ATTENTION once. Their failures only return an error: no response check,
+status or timeout quarantines the host, and no REQUEST SENSE is sent. They are
+refused while the host is quarantined, not ready or in a panic, and with fewer
+than two pooled slots. Calls run one at a time. A command that does not
+complete keeps its slot out of the pool and turns RPMB off until restart.
+
 A window device is read-only and reports a solid state medium (`Device
 Characteristics`, `Medium Type`), which XNU reads through DKIOCISSOLIDSTATE for
 its I/O throttle periods, read-ahead and page-in cluster sizes.
@@ -117,14 +129,17 @@ on two lanes in FAST mode, as the boot firmware leaves it.
 A paced pause is `IODelay(2)`. XNU spins for it only on a CPU registered with
 an idle exit latency above the delay; otherwise the thread blocks on a timer,
 and `pauses` shows the cost. Every command wait ends by its deadline (1 s read,
-2 s write, 10 s cache flush); one that runs out poisons the host.
+2 s write and RPMB, 10 s cache flush); one that runs out poisons the host,
+except an RPMB command's.
 
 ## Tests
 
 `tests/CompletionWait.cpp` drives the completion wait policy through the
 production poll loop. `tests/RootCommands.cpp` runs the production command code against a host model:
 per-slot entries, descriptors, tags and data, the pool, busy retries, the panic
-slot and the one-slot fallback. `tests/check_arm64_root_commands.py` runs it on
+slot and the one-slot fallback, and the RPMB descriptors, frames and unit
+attention retry with injected faults that leave the host usable.
+`tests/check_arm64_root_commands.py` runs it on
 QEMU's UFS controller at EL1 with real cache maintenance, including eight
 outstanding commands and a 512 KiB zero-copy read.
 `tests/VerifiedTableCache.cpp` checks the table cache against `vr_verify_block`
