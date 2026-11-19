@@ -676,11 +676,13 @@ static IOReturn hostRpmbScsi (const uint8_t *cdb, uint32_t cdbLen, unsigned dire
 // The devauth listener relays RPMB frames between the secure world and LU 0xC4, as librpmbservice's rpmb_ufs.c does through Linux's
 // UFS BSG nodes. An RPMB failure may fail only authentication, never block I/O, so these commands and descriptor queries have their
 // own response checks: a bad response, a short transfer, a bad sense length, a SCSI status or a timeout only returns an error.
-// Nothing here quarantines the host, and no REQUEST SENSE is sent. A quarantined, not ready or panicking host is refused before any
-// register or DMA access.
-// Calls run one at a time (gRpmbState 1; a concurrent call gets kIOReturnBusy), each on a pooled slot. A command not seen complete may
-// leave its slot with the controller: that slot stays out of the pool for good and RPMB stays off (gRpmbState 2), so the pool loses at
-// most one slot. RPMB therefore needs at least two pooled slots (gSlotCount >= 3: the last slot is the panic path's).
+// Nothing here quarantines the host, and no REQUEST SENSE is sent. The one exception is outside this path: a fatal controller status
+// (kUfsFatalStatus in IS) raised during an RPMB command stays in IS, and the next root command sees it and quarantines the host, since
+// there is no host reset path. BUSY and TASK SET FULL are sent again as for block I/O (hostRetryable). A quarantined, not ready or
+// panicking host is refused before any register or DMA access.
+// One call runs at a time (gRpmbState 1): a concurrent call returns kIOReturnBusy. Each runs on a pooled slot. A command not seen
+// complete may leave its slot with the controller: that slot stays out of the pool for good and RPMB stays off (gRpmbState 2), so the
+// pool loses at most one slot. RPMB therefore needs at least two pooled slots (gSlotCount >= 3: the last slot is the panic path's).
 static constexpr uint8_t kRpmbLun = 0xc4;
 static constexpr uint32_t kRpmbTimeoutUs = 2000000;
 static constexpr uint8_t kRpmbDescriptorMax = 255;   // READ DESCRIPTOR length asked for (Linux's QUERY_DESC_MAX_SIZE)
@@ -737,13 +739,16 @@ static IOReturn rpmbDescriptor (const UfsSlot &slot, uint8_t idn, uint8_t index,
 }
 
 // One SCSI command to the RPMB LU, checked as hostScsiAwait checks but without its quarantine. 0 on GOOD; kIOReturnNotReady for any
-// other status, with *attention set for CHECK CONDITION with sense key UNIT ATTENTION; else the issue's, wait's or check's error.
-static IOReturn rpmbScsi (const UfsSlot &slot, const uint8_t *cdb, unsigned cdbLength, unsigned direction, uint32_t dataBytes,
-                          bool *attention)
+// other status (in *scsiStatus), with *attention set for CHECK CONDITION with sense key UNIT ATTENTION; else the issue's, wait's or
+// check's error.
+static IOReturn rpmbScsiOnce (const UfsSlot &slot, const uint8_t *cdb, unsigned cdbLength, unsigned direction, uint32_t dataBytes,
+                              bool *attention, uint32_t *scsiStatus)
 {
   *attention = false;
   uint64_t deadline = 0;
-  uint32_t scsi = 0xffff, ocs = 0xf;
+  uint32_t &scsi = *scsiStatus;
+  uint32_t ocs = 0xf;
+  scsi = 0xffff;
   IOReturn status = hostScsiIssue (slot, kRpmbLun, cdb, cdbLength, direction, dataBytes, kRpmbTimeoutUs, &deadline, &scsi,
                                    nullptr, 0, nullptr, false);
   if (status == kIOReturnSuccess) status = hostAwait (slot, dataBytes, deadline, &ocs, nullptr, direction, false);
@@ -772,6 +777,20 @@ static IOReturn rpmbScsi (const UfsSlot &slot, const uint8_t *cdb, unsigned cdbL
   *attention = scsi == 0x02 && key == 6;
   gRootDiagnostic.result = static_cast<uint32_t> (kIOReturnNotReady);
   return kIOReturnNotReady;
+}
+
+// rpmbScsiOnce, sent again while the device answers BUSY or TASK SET FULL, as block I/O is (hostRetryable: up to kBusyRetries times
+// after short pauses, counted in gBusyRetries). Such a command was not accepted, so sending it again does not repeat a write.
+static IOReturn rpmbScsi (const UfsSlot &slot, const uint8_t *cdb, unsigned cdbLength, unsigned direction, uint32_t dataBytes,
+                          bool *attention)
+{
+  IOReturn status;
+  uint32_t scsi = 0xffff;
+  for (unsigned attempt = 0;; ++attempt) {
+    status = rpmbScsiOnce (slot, cdb, cdbLength, direction, dataBytes, attention, &scsi);
+    if (!hostRetryable (status, scsi, attempt)) break;
+  }
+  return status;
 }
 
 static IOReturn rpmbBegin (void)
@@ -835,7 +854,7 @@ static IOReturn hostRpmbInfo (uint32_t *sectors512, uint32_t *relWrCount)
 
 // SECURITY PROTOCOL OUT (toDevice, 0xB5) or IN (0xA2) of `frames` 512-byte RPMB frames, protocol 0xEC, protocol specific 0x0001,
 // through the slot's data area: buf is only read for OUT, written only after a successful IN, and may be unaligned. A UNIT ATTENTION
-// is retried once.
+// is retried once (and BUSY or TASK SET FULL as rpmbScsi retries them).
 static IOReturn hostRpmbTransfer (bool toDevice, void *buf, uint32_t frames)
 {
   if (!buf || frames < 1 || frames > kDataMax / 512) return kIOReturnBadArgument;
