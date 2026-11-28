@@ -9,7 +9,7 @@
 #include "../TransferPoll.h"
 using IOReturn = uint32_t;
 constexpr IOReturn kIOReturnSuccess=0, kIOReturnError=0xe00002bc,
-  kIOReturnBadArgument=0xe00002c2, kIOReturnIOError=0xe00002ca,
+  kIOReturnBadArgument=0xe00002c2, kIOReturnUnsupported=0xe00002c7, kIOReturnIOError=0xe00002ca,
   kIOReturnBusy=0xe00002d5, kIOReturnTimeout=0xe00002d6, kIOReturnNotReady=0xe00002d8;
 #include "../RootTransportLayout.h"
 constexpr unsigned kMicrosecondScale=1;
@@ -52,6 +52,9 @@ static void hostWaitCompletion(unsigned, uint32_t, uint64_t) { IODelay(2); }
 static void hostWaitDone(uint64_t) {}
 static uint64_t hostDmaAddress(const void *) { return 0; }   // no zero copy in the host model
 #include "../RootCommands.h"
+// NativeUfs.cpp is the only caller of the descriptor and RPMB pass-through hooks; refer to them so the model builds with -Werror.
+[[maybe_unused]] static constexpr auto kQueryReadDescHook = &hostQueryReadDesc;
+[[maybe_unused]] static constexpr auto kRpmbScsiHook = &hostRpmbScsi;
 #include "../RootQueue.h"
 extern "C" {
 void ufs_test_reset(Callback cb, uint64_t physical) {
