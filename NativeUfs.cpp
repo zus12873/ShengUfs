@@ -1285,19 +1285,36 @@ static bool hostBringUp (const char **why)
     // 32-bit input, L1 -> L2 with 2 MiB blocks) that maps kExtraIova upward onto one contiguous buffer. Own bank only: refused when it is the storage's.
     // Mainline ath12k owns firmware memory, CE, DP refill and monitor rings.
     // The former 48 MiB window exhausted before HTC startup on WCN7850.
-    constexpr uint32_t kExtraIova = 0x10000000U, kExtraBlocks = 64, kBlock = 2U << 20;
+    // wifi-dma-mib=<48..128> sizes the WCN7850 SMMU DMA window in MiB (default 96; wifi-dma-mib=128 restores 128 MiB).
+    constexpr uint32_t kExtraIova = 0x10000000U, kBlock = 2U << 20;
+    uint32_t dmaMiB = 96;
+    PE_parse_boot_argn ("wifi-dma-mib", &dmaMiB, sizeof (dmaMiB));
+    if (dmaMiB < 48) dmaMiB = 48;
+    if (dmaMiB > 128) dmaMiB = 128;
+    const uint32_t kExtraBlocks = (dmaMiB + 1) / 2;
+    uint64_t allocBytes = static_cast<uint64_t> (kExtraBlocks) * kBlock;
     IOBufferMemoryDescriptor *buffer = IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-      static_cast<IOOptionBits> (kIOMemoryMapperNone) , (kExtraBlocks + 1) * kBlock, kBlock);
+      static_cast<IOOptionBits> (kIOMemoryMapperNone), allocBytes, kBlock);
+    if (buffer && (buffer->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone) & (kBlock - 1)) != 0) {
+      buffer->release ();
+      allocBytes = static_cast<uint64_t> (kExtraBlocks + 1) * kBlock;
+      buffer = IOBufferMemoryDescriptor::inTaskWithOptions (
+        kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+        static_cast<IOOptionBits> (kIOMemoryMapperNone), allocBytes, kBlock);
+    }
     IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
       static_cast<IOOptionBits> (kIOMemoryMapperNone), 8192, 4096);
-    if (buffer && tables && (extraReport[0] >> 16) != (report[0] >> 16)) {
-      uint8_t *bva = static_cast<uint8_t *> (buffer->getBytesNoCopy ());
-      uint64_t bpa = buffer->getPhysicalSegment (0, nullptr, kIOMemoryMapperNone);
-      uint64_t shift = (kBlock - (bpa & (kBlock - 1))) & (kBlock - 1);
-      bva += shift; bpa += shift;
-      bzero (buffer->getBytesNoCopy (), (kExtraBlocks + 1) * kBlock);
+    IOByteCount segLen = 0;
+    const uint64_t rawBpa = buffer ? buffer->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone) : 0;
+    const uint64_t shift = (kBlock - (rawBpa & (kBlock - 1))) & (kBlock - 1);
+    const uint64_t needBytes = static_cast<uint64_t> (kExtraBlocks) * kBlock;
+    if (buffer && tables && (extraReport[0] >> 16) != (report[0] >> 16) &&
+        rawBpa != 0 && segLen >= shift && (segLen - shift) >= needBytes) {
+      uint8_t *bva = static_cast<uint8_t *> (buffer->getBytesNoCopy ()) + shift;
+      uint64_t bpa = rawBpa + shift;
+      bzero (buffer->getBytesNoCopy (), allocBytes);
       uint64_t *l1 = static_cast<uint64_t *> (tables->getBytesNoCopy ());
       uint64_t *l2 = l1 + 512;
       bzero (l1, 8192);
@@ -1344,7 +1361,7 @@ static bool hostBringUp (const char **why)
       // The CPU reaches the buffer through a second mapping that is not cached (the buffer's own kernel mapping is cached), so what the CPU writes is in
       // memory when the endpoint reads it and what the endpoint writes is seen at once, whether or not the link is cache coherent. The cached lines are
       // written back and dropped first, and that mapping is not used again.
-      for (uint64_t off = 0; off < (kExtraBlocks + 1) * static_cast<uint64_t> (kBlock); off += 64)
+      for (uint64_t off = 0; off < allocBytes; off += 64)
         __asm__ volatile ("dc civac, %0" :: "r" (static_cast<uint8_t *> (buffer->getBytesNoCopy ()) + off) : "memory");
       __asm__ volatile ("dsb sy" ::: "memory");
       IOMemoryMap *wc = buffer->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
