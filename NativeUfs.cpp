@@ -1306,12 +1306,33 @@ static bool hostBringUp (const char **why)
     IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
       static_cast<IOOptionBits> (kIOMemoryMapperNone), 8192, 4096);
-    IOByteCount segLen = 0;
-    const uint64_t rawBpa = buffer ? buffer->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone) : 0;
+    // XNU splits IOBufferMemoryDescriptor into <= MAX_UPL_SIZE_BYTES (64 MiB) ioPLBlock UPLs,
+    // so a single getPhysicalSegment(0, &segLen, kIOMemoryMapperNone) caps segLen at 64 MiB even
+    // when the entire allocation is physically contiguous. Walk every segment up to allocBytes
+    // and verify unbroken physical contiguity across UPL boundaries.
+    uint64_t rawBpa = 0;
+    uint64_t totalContig = 0;
+    if (buffer) {
+      IOByteCount off = 0;
+      while (off < allocBytes) {
+        IOByteCount segLen = 0;
+        const uint64_t segPa = buffer->getPhysicalSegment (off, &segLen, kIOMemoryMapperNone);
+        if (segPa == 0 || segLen == 0) break;
+        const uint64_t rem = allocBytes - off;
+        const uint64_t step = (segLen > rem) ? rem : segLen;
+        if (off == 0) {
+          rawBpa = segPa;
+        } else if (rawBpa > UINT64_MAX - totalContig || segPa != rawBpa + totalContig) {
+          break;
+        }
+        totalContig += step;
+        off += step;
+      }
+    }
     const uint64_t shift = (kBlock - (rawBpa & (kBlock - 1))) & (kBlock - 1);
     const uint64_t needBytes = static_cast<uint64_t> (kExtraBlocks) * kBlock;
     if (buffer && tables && (extraReport[0] >> 16) != (report[0] >> 16) &&
-        rawBpa != 0 && segLen >= shift && (segLen - shift) >= needBytes) {
+        rawBpa != 0 && totalContig >= shift && (totalContig - shift) >= needBytes) {
       uint8_t *bva = static_cast<uint8_t *> (buffer->getBytesNoCopy ()) + shift;
       uint64_t bpa = rawBpa + shift;
       bzero (buffer->getBytesNoCopy (), allocBytes);
@@ -1369,6 +1390,9 @@ static bool hostBringUp (const char **why)
       native_ufs_extra_uncached = wc != nullptr;
       native_ufs_extra_bytes = kExtraBlocks * kBlock - 0;
       native_ufs_extra_iova = kExtraIova;
+    } else {
+      if (buffer) buffer->release ();
+      if (tables) tables->release ();
     }
     native_ufs_extra_stream = 0x80000000U | extraReport[0];
   }
