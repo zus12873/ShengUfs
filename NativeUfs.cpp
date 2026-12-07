@@ -1379,15 +1379,22 @@ static bool hostBringUp (const char **why)
         native_ufs_extra_atos[0] = tested; native_ufs_extra_atos[1] = faults; native_ufs_extra_atos[2] = wrong;
         if (native_ufs_extra_atos[3] == 0) native_ufs_extra_atos[3] = first;
       }
-      // The CPU reaches the buffer through a second mapping that is not cached (the buffer's own kernel mapping is cached), so what the CPU writes is in
-      // memory when the endpoint reads it and what the endpoint writes is seen at once, whether or not the link is cache coherent. The cached lines are
-      // written back and dropped first, and that mapping is not used again.
-      for (uint64_t off = 0; off < allocBytes; off += 64)
-        __asm__ volatile ("dc civac, %0" :: "r" (static_cast<uint8_t *> (buffer->getBytesNoCopy ()) + off) : "memory");
-      __asm__ volatile ("dsb sy" ::: "memory");
-      IOMemoryMap *wc = buffer->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
-      native_ufs_extra_va = wc ? reinterpret_cast<uint8_t *> (wc->getVirtualAddress ()) + (bva - static_cast<uint8_t *> (buffer->getBytesNoCopy ())) : bva;
-      native_ufs_extra_uncached = wc != nullptr;
+      // SM8550 pcie@1c00000 is hardware dma-coherent and the stage 1 L2 table above maps the window write-back inner-shareable
+      // (MAIR=0xff, SH=3) when wifi-attr!=1, matching the kernel's normal cached mapping (bva). Passing wifi-dma-wc=1 or wifi-attr=1
+      // restores the write-combine non-cacheable second mapping after cleaning and invalidating the cached lines once.
+      uint32_t dmaWc = 0;
+      PE_parse_boot_argn ("wifi-dma-wc", &dmaWc, sizeof (dmaWc));
+      if (attr == 1 || dmaWc != 0) {
+        for (uint64_t off = 0; off < allocBytes; off += 64)
+          __asm__ volatile ("dc civac, %0" :: "r" (static_cast<uint8_t *> (buffer->getBytesNoCopy ()) + off) : "memory");
+        __asm__ volatile ("dsb sy" ::: "memory");
+        IOMemoryMap *wc = buffer->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+        native_ufs_extra_va = wc ? reinterpret_cast<uint8_t *> (wc->getVirtualAddress ()) + (bva - static_cast<uint8_t *> (buffer->getBytesNoCopy ())) : bva;
+        native_ufs_extra_uncached = wc != nullptr;
+      } else {
+        native_ufs_extra_va = bva;
+        native_ufs_extra_uncached = 0;
+      }
       native_ufs_extra_bytes = kExtraBlocks * kBlock - 0;
       native_ufs_extra_iova = kExtraIova;
     } else {
