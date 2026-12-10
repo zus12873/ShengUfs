@@ -37,7 +37,9 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
     else if (!(address==0x60 && ((fault==Fault::Stop && !value) || (fault==Fault::Start && value))) &&
              !(address==0x54 && fault==Fault::HighBase)) registers.at(address/4)=uint32_t(value);
     if (address==0x58) {
-      assert(released); released=false;
+      if (gUfsCoherent) { memcpy(device.data(), memory, sizeof(memory)); }
+      else { assert(released); }
+      released=false;
       // Exactly one doorbell bit, of an even request list entry (RootTransportLayout.h).
       assert(value && !(value&(value-1)));
       const unsigned entry=unsigned(__builtin_ctz(uint32_t(value)));
@@ -102,6 +104,7 @@ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
       if (fault==Fault::UnitAttention && attentionLeft && cmd[0]==1) {
         --attentionLeft; rsp[7]=2; rsp[11]=20; rsp[33]=18; rsp[34]=0x70; rsp[36]=6; rsp[46]=0x29; rsp[47]=0;
       }
+      if (gUfsCoherent) { memcpy(memory, device.data(), sizeof(memory)); }
     }
   }
   if (op==2 || op==3) {
@@ -343,6 +346,28 @@ int main()
       reset(); ufs_test_slots(count); assert(ufs_test_rpmb_transfer(1,frame.data(),1)==kIOReturnNotReady && writes==0);
     }
     reset(); ufs_test_slots(3); assert(ufs_test_rpmb_transfer(1,frame.data(),1)==0 && ufs_test_free_slots()==3);
+  }
+  {
+    // Coherent mode (caihong v110 migration): skips UCD + data cacheCivac/cacheInvalidate (only UTRD cleaned when cached).
+    reset();
+    assert(ufs_test_read(0,1,4,out.data())==0);
+    const unsigned nonCohReadReleases = releases;
+    assert(nonCohReadReleases == 3);   // UTRD + UCD + data
+    reset();
+    const unsigned beforeNop = releases;
+    assert(ufs_test_nop()==0);
+    assert(releases - beforeNop == 2); // UTRD + UCD
+    // In coherent mode, UCD + data bypass cacheCivac/cacheInvalidate completely (1 release for cached UTRD only).
+    reset();
+    ufs_test_set_coherent(1);
+    const unsigned beforeCohNop = releases;
+    assert(ufs_test_nop()==0);
+    assert(releases - beforeCohNop == 1); // UTRD only; UCD skipped!
+    const unsigned beforeCohRd = releases;
+    dataAcquired = false;
+    assert(ufs_test_read(0,1,4,out.data())==0);
+    assert(releases - beforeCohRd == 1 && !dataAcquired); // UTRD only; UCD + data clean & invalidate skipped!
+    ufs_test_set_coherent(0);
   }
   puts("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
   puts("PASS: actual command/queue path; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal and full-width DMA;"
