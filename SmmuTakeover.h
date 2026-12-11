@@ -158,3 +158,25 @@ static inline void ufsSmmuFillIdentityL1(uint64_t *l1, uint64_t tblPa)
   l1[0] = (tblPa & ~0xfffULL) | 3ULL;
   for (uint64_t g = 2; g < 64; ++g) l1[g] = (g << 30) | kUfsSmmuBlockWbIs;
 }
+
+// UFSHCI 2.1/3.1/4.0 Auto-Hibernate Idle Timer (CAP 0x00 bit 23, AHIT 0x18).
+static constexpr uint32_t kUfsCapAutoHibern8 = (1U << 23);
+static constexpr uint32_t kUfsAhitMaxMs = 1000U;
+static inline uint32_t ufsAhitEncodeMs (uint32_t ms)
+{
+  if (ms == 0U) return 0U;
+  if (ms > kUfsAhitMaxMs) ms = kUfsAhitMaxMs;
+  return (3U << 10) | (ms & 0x3ffU);   // scale 3 = 1 ms
+}
+static inline uint32_t ufsAhitDecodeMs (uint32_t reg)
+{
+  const uint32_t timer = reg & 0x3ffU;
+  const uint32_t scale = (reg >> 10) & 0x7U;
+  if (timer == 0U || scale > 5U) return 0U;
+  if (scale == 3U) return timer;
+  if (scale == 4U) return timer * 10U;
+  if (scale == 5U) return timer * 100U;
+  if (scale == 2U) return timer / 10U;
+  if (scale == 1U) return timer / 100U;
+  return timer / 1000U;
+}

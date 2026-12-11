@@ -86,7 +86,6 @@ int main()
   reset(); p=plan(); drop=0xffffffffU; assert(!configure());
   r[(0x1800+4*p.bank)/4]=0x10001; p=plan(); assert(p.error);
   writes.clear(); assert(configure() && writes.empty());
-  // Stage-1 36-bit 1 GiB WB-IS identity mapping helpers for hardware-coherent UFS stream 0x60.
   {
     uint32_t tcr2 = 0;
     assert(ufsSmmuSupports36BitStage1(0x40000080U, 0x5111U, &tcr2)); // SM8550 IDR2: 36-bit IAS/OAS/UBS
@@ -109,5 +108,11 @@ int main()
     assert(l1[63] == ((63ULL << 30) | kUfsSmmuBlockWbIs)); // 63..64 GiB top
     assert(l1[64] == 0 && l1[511] == 0);
   }
-  puts("PASS: SMMU geometry/conflicts, VA64 high-DMA regression, full-range width limits, ordered configuration, reuse/repair, blocked-write refusal, and Stage-1 36-bit WB-IS identity helpers");
+  // UFS Auto-Hibern8 AHIT encode/decode checks.
+  assert(ufsAhitEncodeMs(0) == 0 && ufsAhitDecodeMs(0) == 0);
+  assert(ufsAhitEncodeMs(15) == ((3U << 10) | 15U) && ufsAhitDecodeMs(ufsAhitEncodeMs(15)) == 15U);
+  assert(ufsAhitEncodeMs(1000) == ((3U << 10) | 1000U) && ufsAhitDecodeMs(ufsAhitEncodeMs(1000)) == 1000U);
+  assert(ufsAhitEncodeMs(2500) == ufsAhitEncodeMs(1000));
+  assert(ufsAhitDecodeMs((6U << 10) | 10U) == 0);
+  puts("PASS: SMMU geometry/conflicts, VA64 high-DMA regression, full-range width limits, ordered configuration, reuse/repair, blocked-write refusal, Stage-1 36-bit WB-IS identity helpers, and UFS AHIT");
 }

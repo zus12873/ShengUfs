@@ -1333,6 +1333,50 @@ static void hostEnableInterrupt (void)
   native_ufs_irq_mode = 1;
 }
 
+// T2: UFSHCI Auto-Hibern8 (AHIT reg 0x18). Hardware enters/exits HIBERN8 transparently on idle/doorbell
+// without software intervention when CAP bit 23 is set. Gated by native-ufs-ah8=<ms> and kern.unixnu_ufs_ah8.
+static volatile uint32_t gUfsAh8Cap = 0;
+static volatile uint32_t gUfsAh8Ms = 0;
+static volatile uint32_t gUfsAh8Reg = 0;
+static void hostConfigureAutoHibern8 (void)
+{
+  if (!gHost.hc) return;
+  const uint32_t cap = read32 (gHost.hc, 0x00);
+  const bool supported = (cap & kUfsCapAutoHibern8) != 0U;
+  __atomic_store_n (&gUfsAh8Cap, supported ? 1U : 0U, __ATOMIC_RELEASE);
+  uint32_t ah8Ms = 0;
+  PE_parse_boot_argn ("native-ufs-ah8", &ah8Ms, sizeof (ah8Ms));
+  if (ah8Ms > kUfsAhitMaxMs) ah8Ms = kUfsAhitMaxMs;
+  if (supported && ah8Ms > 0U) {
+    const uint32_t enc = ufsAhitEncodeMs (ah8Ms);
+    write32 (gHost.hc, 0x18, enc);
+    __asm__ volatile ("dsb sy" ::: "memory");
+    const uint32_t rb = read32 (gHost.hc, 0x18);
+    __atomic_store_n (&gUfsAh8Reg, rb, __ATOMIC_RELEASE);
+    __atomic_store_n (&gUfsAh8Ms, ufsAhitDecodeMs (rb), __ATOMIC_RELEASE);
+  } else {
+    const uint32_t rb = read32 (gHost.hc, 0x18);
+    __atomic_store_n (&gUfsAh8Reg, rb, __ATOMIC_RELEASE);
+    __atomic_store_n (&gUfsAh8Ms, ufsAhitDecodeMs (rb), __ATOMIC_RELEASE);
+  }
+}
+extern "C" int native_ufs_ah8_control (int set, int value)
+{
+  if (!gHost.ready || gHost.poisoned || !gHost.hc || !gHost.lock) return -1;
+  if (!set) return static_cast<int> (__atomic_load_n (&gUfsAh8Ms, __ATOMIC_ACQUIRE));
+  if (value < 0 || value > static_cast<int> (kUfsAhitMaxMs)) return -2;
+  if (__atomic_load_n (&gUfsAh8Cap, __ATOMIC_ACQUIRE) == 0U) return -3;
+  const uint32_t enc = ufsAhitEncodeMs (static_cast<uint32_t> (value));
+  IOLockLock (gHost.lock);
+  write32 (gHost.hc, 0x18, enc);
+  __asm__ volatile ("dsb sy" ::: "memory");
+  const uint32_t rb = read32 (gHost.hc, 0x18);
+  IOLockUnlock (gHost.lock);
+  __atomic_store_n (&gUfsAh8Reg, rb, __ATOMIC_RELEASE);
+  __atomic_store_n (&gUfsAh8Ms, ufsAhitDecodeMs (rb), __ATOMIC_RELEASE);
+  return 0;
+}
+
 // The request list on a write-combined page of its own (RootTransportLayout.h): every entry serves a slot, and region A's slots use
 // entries 0..n-1. With 32 entries and region A's 16 slots, region B adds slots 16..31. Any refusal (allocation, address beyond the
 // stream's bypass width or 32 bits without 64-bit addressing, mapping) keeps region A's list and entries 0, 2, ...
@@ -1696,6 +1740,7 @@ static bool hostBringUp (const char **why)
       gHost.ready = true;
       probeUfsCoherence ();
       hostEnableInterrupt ();
+      hostConfigureAutoHibern8 ();
       return true;
     }
     if (gHost.poisoned) break;
@@ -2836,7 +2881,7 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
   }
   snprintf (out, size, "UFS direct=%llu staged=%llu busy=%llu long=%c/%u pauses=%llu/%lluus spins=%llu/%lluus yields=%llu "
             "done=%llu/%llu/%llu/%llu/%llu old=%llu/%x/%u takers=%u poison=%u/%x/%x irqs=%llu sleeps=%llu wakes=%llu/%lluus "
-            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu coh=%u/%d",
+            "max=%lluus timeouts=%llu win=%llu/%lluM/%llums wait=%llu/%llums vb=%llu vt=%llu/%llu/%llu/%llu/%llu/%llu vtc=%llu/%llu coh=%u/%d ah8=%u/%ums/0x%x",
             count (gDirectCommands), count (gStagedCommands), count (gBusyRetries), kind ? static_cast<char> (kind) : '-',
             __atomic_load_n (&gStoreMaxBlocks, __ATOMIC_RELAXED), count (gWaitPauses), us (count (gWaitPauseTicks)),
             static_cast<unsigned long long> (spins), us (spinTicks), count (gWaitYields), count (gWaitRange[0]), count (gWaitRange[1]),
@@ -2847,7 +2892,10 @@ extern "C" void native_ufs_stats_text (char *out, size_t size)
             us (count (gIrqWakeMaxTicks)), count (gIrqTimeouts), count (gWindowRequests), count (gWindowBytes) >> 20,
             us (count (gWindowTicks)) / 1000, count (gBounceWaits), us (count (gBounceWaitTicks)) / 1000, verified,
             vtHits, vtMisses, vtReads, vtEvictions, vtWaits, vtFailures, vtPages, vtWiredKiB,
-            gUfsCoherent ? 1U : 0U, static_cast<int> (gUfsCoherentProbed));
+            gUfsCoherent ? 1U : 0U, static_cast<int> (gUfsCoherentProbed),
+            __atomic_load_n (&gUfsAh8Cap, __ATOMIC_RELAXED),
+            __atomic_load_n (&gUfsAh8Ms, __ATOMIC_RELAXED),
+            __atomic_load_n (&gUfsAh8Reg, __ATOMIC_RELAXED));
 }
 
 void NativeUfsBlock::free ()
