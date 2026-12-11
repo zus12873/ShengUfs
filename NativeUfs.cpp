@@ -1178,11 +1178,10 @@ static bool ufsAtosCheck (uintptr_t cb, uint64_t pa)
   return out == page;
 }
 
-static void ufsSmmuRollbackBypass (uintptr_t smmu, uintptr_t cb, uint32_t bank)
+static void ufsSmmuRollbackBypass (uintptr_t cb)
 {
   write32 (cb, 0x0, 0);
   __asm__ volatile ("dsb sy; isb" ::: "memory");
-  write32 (smmu, 0x1000 + 4 * bank, 0x10000U);
   const uint32_t fsr = read32 (cb, 0x58);
   if (fsr & (1U << 30)) write32 (cb, 0x8, 1U);
   if (fsr & kUfsSmmuFaults) write32 (cb, 0x58, fsr);
@@ -1196,7 +1195,6 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
 {
   if (!gHost.smmu || !gHost.cb || gUfsSmmuBank == 0xffffffffU) return false;
   const uintptr_t smmu = gHost.smmu, cb = gHost.cb;
-  const uint32_t bank = gUfsSmmuBank;
   const uint32_t idr0 = read32 (smmu, 0x20), idr2 = read32 (smmu, 0x28);
   uint32_t tcr2 = 0;
   if (!ufsSmmuSupports36BitStage1 (idr0, idr2, &tcr2)) return false;
@@ -1211,12 +1209,12 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
     tbl->release ();
     return false;
   }
-  ufsSmmuFillIdentityL1 (l1);
+  ufsSmmuFillIdentityL1 (l1, tblPa);
   cacheCivac (l1, 4096);
 
   write32 (cb, 0x0, 0);
   __asm__ volatile ("dsb sy; isb" ::: "memory");
-  write32 (smmu, 0x1000 + 4 * bank, kUfsSmmuCbarS1Wb);
+  // Keep CBAR=0x10000 untouched (same as proven Wi-Fi WB-IS Stage-1 setup on apps_smmu).
   write32 (cb, 0x20, static_cast<uint32_t> (tblPa));
   write32 (cb, 0x24, static_cast<uint32_t> (tblPa >> 32));
   write32 (cb, 0x10, tcr2);
@@ -1232,7 +1230,7 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
   const uint32_t fsrPre = read32 (cb, 0x58);
   if (fsrPre & kUfsSmmuFaults) write32 (cb, 0x58, fsrPre);
   if (!tlbOk || read32 (cb, 0x20) != static_cast<uint32_t> (tblPa) || read32 (cb, 0x30) != kUfsSmmuTcr36) {
-    ufsSmmuRollbackBypass (smmu, cb, bank);
+    ufsSmmuRollbackBypass (cb);
     tbl->release ();
     return false;
   }
@@ -1248,7 +1246,7 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
          ((read32 (cb, 0x58) & kUfsSmmuFaults) == 0);
   }
   if (!ok) {
-    ufsSmmuRollbackBypass (smmu, cb, bank);
+    ufsSmmuRollbackBypass (cb);
     tbl->release ();
     return false;
   }
@@ -1314,7 +1312,7 @@ static void probeUfsCoherence (void)
   if (!ok && probe) cacheCivac (probe, 4096);
   gUfsCoherent = ok && !gHost.poisoned;
   if (!gUfsCoherent && stage1Enabled) {
-    ufsSmmuRollbackBypass (gHost.smmu, gHost.cb, gUfsSmmuBank);
+    ufsSmmuRollbackBypass (gHost.cb);
     if (gUfsSmmuTable) { gUfsSmmuTable->release (); gUfsSmmuTable = nullptr; }
   }
   gUfsCoherentProbed = gUfsCoherent ? 1 : -4;

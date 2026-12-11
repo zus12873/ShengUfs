@@ -99,13 +99,15 @@ int main()
     assert(!ufsSmmuSupports36BitStage1(0x00000080U, 0x5111U, &tcr2)); // No S1TS rejected
     assert(!ufsSmmuSupports36BitStage1(0x40000080U, 0x4111U, &tcr2)); // No 4K granule rejected
     uint64_t l1[512];
-    ufsSmmuFillIdentityL1(l1);
-    assert(l1[0] == kUfsSmmuBlockWbIs);
+    const uint64_t tblPa = 0x8c1234000ULL;
+    ufsSmmuFillIdentityL1(l1, tblPa);
+    assert(l1[0] == (tblPa | 3ULL));                       // Self-referencing L0->L1 table pointer (i564 safe)
+    assert(l1[1] == 0);                                    // Below 0x80000000 unmapped
+    assert(l1[2] == ((2ULL << 30) | kUfsSmmuBlockWbIs));   // 0x80000000 low bank start
     assert(l1[3] == ((3ULL << 30) | kUfsSmmuBlockWbIs));   // 0xc0000000 low bank
     assert(l1[35] == ((35ULL << 30) | kUfsSmmuBlockWbIs)); // 0x8c0000000 12 GiB high bank
     assert(l1[63] == ((63ULL << 30) | kUfsSmmuBlockWbIs)); // 63..64 GiB top
     assert(l1[64] == 0 && l1[511] == 0);
-    assert(kUfsSmmuCbarS1Wb == 0x1f300U);
   }
   puts("PASS: SMMU geometry/conflicts, VA64 high-DMA regression, full-range width limits, ordered configuration, reuse/repair, blocked-write refusal, and Stage-1 36-bit WB-IS identity helpers");
 }
