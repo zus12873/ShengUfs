@@ -125,3 +125,34 @@ static const char *configureUfsSmmu(const UfsSmmuPlan &p, uint16_t stream, Read 
     return "SMMU stream mapping readback";
   return nullptr;
 }
+// Stage-1 36-bit (64 GiB) 1 GiB-block WB-IS identity mapping for dma-coherent UFS stream 0x60:
+// matches Linux arm-smmu (CBAR=0x1f300, MAIR0=0xff, SH=InnerShareable, AF=1, nG=1, AP=RW)
+// in a single 4 KiB L1 table (64 entries, zero TLB pressure). Caller validates with ATOS + FSR
+// and rolls back atomically to SCTLR=0 bypass on any mismatch.
+static constexpr uint32_t kUfsSmmuCbarS1Wb = 0x10000U | (0xfU << 12) | (3U << 8); // TYPE=1, MEMATTR=WB(0xf), BPSHCFG=NSH(3)
+static constexpr uint32_t kUfsSmmuTcr36 = 28U | (1U << 23);                        // T0SZ=28 (36-bit L1), EPD1=1, 4K granule, NC walks
+static constexpr uint32_t kUfsSmmuMairWb = 0xffU;                                  // AttrIndx 0: Normal Inner/Outer WB-RWA
+static constexpr uint32_t kUfsSmmuSctlrOn = 1U | (1U << 5) | (1U << 6);            // M | CFRE | CFIE
+static constexpr uint32_t kUfsSmmuFaults = 0xc00001feU;
+static constexpr uint64_t kUfsSmmuBlockWbIs = (1ULL << 11) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | 1ULL; // nG|AF|SH=IS|AP=RW|Block
+
+static inline bool ufsSmmuSupports36BitStage1(uint32_t idr0, uint32_t idr2, uint32_t *tcr2Out)
+{
+  if (!(idr0 & (1U << 30)) || !(idr2 & (1U << 12))) return false;
+  const unsigned ias = ufsSmmuAddressBits(idr2 & 15U);
+  const unsigned oasCode = (idr2 >> 4) & 15U;
+  const unsigned oas = ufsSmmuAddressBits(oasCode);
+  const unsigned ubs = ufsSmmuAddressBits((idr2 >> 8) & 15U);
+  if (ias < 36 || oas < 36 || ubs < 36) return false;
+  if (tcr2Out) {
+    const uint32_t paSize = oasCode < 5U ? oasCode : 5U;
+    *tcr2Out = paSize | (7U << 15); // PASIZE=OAS, SEP=7 (upstream zero-extend)
+  }
+  return true;
+}
+
+static inline void ufsSmmuFillIdentityL1(uint64_t *l1)
+{
+  for (unsigned i = 0; i < 512; ++i) l1[i] = 0;
+  for (uint64_t g = 0; g < 64; ++g) l1[g] = (g << 30) | kUfsSmmuBlockWbIs;
+}

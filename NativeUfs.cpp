@@ -1153,10 +1153,109 @@ static uint64_t hostDmaAddress (const void *va)
 }
 extern "C" void native_ufs_set_zero_copy (int on) { gZeroCopy = on != 0; }
 extern "C" void native_ufs_set_spin (uint32_t us) { gSpinUs = us; }
-// Read-only 3-round LBA 1 silicon data-path coherence probe (non-poisoning):
-// slot.ucd (<= 192 B) stays cache-maintained so commands always complete cleanly even on
-// non-coherent SMMU bypass; verifies controller->CPU snooping on a dirty 4 KiB page without dc civac/ivac.
-static volatile int32_t gUfsCoherentProbed = 0;   // 0=not run, 1=proven coherent, -1=failed, -2=disabled
+// Stage-1 36-bit 1 GiB WB-IS identity map + 3-round read-only LBA 1 silicon data-path coherence probe.
+// Under bare SMMU bypass (CB_SCTLR=0, CBAR=0x10000), SM8550 UFS stream 0x60 does not snoop CPU caches.
+// Enabling Stage-1 1 GiB WB-IS blocks (MAIR0=0xff, SH=IS, CBAR=0x1f300) matches Linux arm-smmu for
+// dma-coherent ufshc@1d84000. ATOS verifies translation before any UFS command; slot.ucd stays cleaned;
+// any failure rolls back atomically to SCTLR=0 bypass with zero poisoning.
+// gUfsCoherentProbed: 0=not run, 1=proven coherent, -1=ref/alloc fail, -2=disabled, -3=stage1/ATOS fail, -4=snoop mismatch.
+static volatile int32_t gUfsCoherentProbed = 0;
+static uint32_t gUfsSmmuBank = 0xffffffffU;
+static IOBufferMemoryDescriptor *gUfsSmmuTable = nullptr;
+
+static bool ufsAtosCheck (uintptr_t cb, uint64_t pa)
+{
+  const uint64_t page = pa & ~0xfffULL;
+  write32 (cb, 0x800, static_cast<uint32_t> (page));
+  write32 (cb, 0x804, static_cast<uint32_t> (page >> 32));
+  __asm__ volatile ("dsb sy" ::: "memory");
+  uint32_t spin = 0;
+  while ((read32 (cb, 0x8f0) & 1U) && ++spin < 100000U) { }
+  if (spin >= 100000U) return false;
+  const uint32_t parLo = read32 (cb, 0x50), parHi = read32 (cb, 0x54);
+  if (parLo & 1U) return false;
+  const uint64_t out = ((static_cast<uint64_t> (parHi) << 32) | parLo) & 0x0000fffffffff000ULL;
+  return out == page;
+}
+
+static void ufsSmmuRollbackBypass (uintptr_t smmu, uintptr_t cb, uint32_t bank)
+{
+  write32 (cb, 0x0, 0);
+  __asm__ volatile ("dsb sy; isb" ::: "memory");
+  write32 (smmu, 0x1000 + 4 * bank, 0x10000U);
+  const uint32_t fsr = read32 (cb, 0x58);
+  if (fsr & (1U << 30)) write32 (cb, 0x8, 1U);
+  if (fsr & kUfsSmmuFaults) write32 (cb, 0x58, fsr);
+  write32 (cb, 0x618, 0);
+  write32 (cb, 0x7f0, 0);
+  __asm__ volatile ("dsb sy; isb" ::: "memory");
+  for (unsigned spin = 0; spin < 100000U && (read32 (cb, 0x7f4) & 1U); ++spin) { }
+}
+
+static bool enableUfsStage1Coherent (uint64_t probePhys)
+{
+  if (!gHost.smmu || !gHost.cb || gUfsSmmuBank == 0xffffffffU) return false;
+  const uintptr_t smmu = gHost.smmu, cb = gHost.cb;
+  const uint32_t bank = gUfsSmmuBank;
+  const uint32_t idr0 = read32 (smmu, 0x20), idr2 = read32 (smmu, 0x28);
+  uint32_t tcr2 = 0;
+  if (!ufsSmmuSupports36BitStage1 (idr0, idr2, &tcr2)) return false;
+  IOBufferMemoryDescriptor *tbl = IOBufferMemoryDescriptor::inTaskWithOptions (
+    kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
+    static_cast<IOOptionBits> (kIOMemoryMapperNone), 4096, 4096);
+  if (!tbl) return false;
+  uint64_t *l1 = static_cast<uint64_t *> (tbl->getBytesNoCopy ());
+  IOByteCount segLen = 0;
+  const uint64_t tblPa = tbl->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone);
+  if (!l1 || !tblPa || (tblPa & 4095) || segLen < 4096 || tblPa >= (1ULL << 36)) {
+    tbl->release ();
+    return false;
+  }
+  ufsSmmuFillIdentityL1 (l1);
+  cacheCivac (l1, 4096);
+
+  write32 (cb, 0x0, 0);
+  __asm__ volatile ("dsb sy; isb" ::: "memory");
+  write32 (smmu, 0x1000 + 4 * bank, kUfsSmmuCbarS1Wb);
+  write32 (cb, 0x20, static_cast<uint32_t> (tblPa));
+  write32 (cb, 0x24, static_cast<uint32_t> (tblPa >> 32));
+  write32 (cb, 0x10, tcr2);
+  write32 (cb, 0x30, kUfsSmmuTcr36);
+  write32 (cb, 0x38, kUfsSmmuMairWb);
+  write32 (cb, 0x618, 0);
+  write32 (cb, 0x7f0, 0);
+  __asm__ volatile ("dsb sy; isb" ::: "memory");
+  bool tlbOk = false;
+  for (unsigned spin = 0; spin < 100000U; ++spin) {
+    if (!(read32 (cb, 0x7f4) & 1U)) { tlbOk = true; break; }
+  }
+  const uint32_t fsrPre = read32 (cb, 0x58);
+  if (fsrPre & kUfsSmmuFaults) write32 (cb, 0x58, fsrPre);
+  if (!tlbOk || read32 (cb, 0x20) != static_cast<uint32_t> (tblPa) || read32 (cb, 0x30) != kUfsSmmuTcr36) {
+    ufsSmmuRollbackBypass (smmu, cb, bank);
+    tbl->release ();
+    return false;
+  }
+  write32 (cb, 0x0, kUfsSmmuSctlrOn);
+  __asm__ volatile ("dsb sy; isb" ::: "memory");
+
+  // If SMMU implements ATOS (IDR0.ATOSNS == 0), verify 1:1 translation of low bank, host DMA, and probe page before any UFS I/O.
+  bool ok = (read32 (cb, 0x58) & kUfsSmmuFaults) == 0;
+  if (ok && !(idr0 & (1U << 26))) {
+    ok = ufsAtosCheck (cb, 0xd0000000ULL) &&
+         ufsAtosCheck (cb, gHost.phys) &&
+         ufsAtosCheck (cb, probePhys) &&
+         ((read32 (cb, 0x58) & kUfsSmmuFaults) == 0);
+  }
+  if (!ok) {
+    ufsSmmuRollbackBypass (smmu, cb, bank);
+    tbl->release ();
+    return false;
+  }
+  gUfsSmmuTable = tbl;
+  return true;
+}
+
 static void probeUfsCoherence (void)
 {
   uint32_t wanted = 1;
@@ -1185,6 +1284,17 @@ static void probeUfsCoherence (void)
   IOByteCount segLen = 0;
   const uint64_t phys = dma->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone);
   bool ok = (probe && phys && !(phys & 4095) && segLen >= 4096 && phys < gDmaLimit);
+  bool stage1Enabled = false;
+  if (ok) {
+    stage1Enabled = enableUfsStage1Coherent (phys);
+    if (!stage1Enabled) {
+      gUfsCoherent = false;
+      gUfsCoherentProbed = -3;
+      dma->release ();
+      IOFree (ref, 4096);
+      return;
+    }
+  }
   const uint8_t fills[3] = { 0x5A, 0xA5, 0x3C };
   gUfsCoherent = true;
   for (unsigned r = 0; ok && r < 3; ++r) {
@@ -1198,11 +1308,16 @@ static void probeUfsCoherence (void)
     uint32_t scsi = 0;
     const IOReturn st = hostScsiDir (slot, 0, cdb, 10, 2U, 4096U, 1000000U, &scsi, &prd, 1U, probe);
     hostSlotGive (slot, pooled);
-    if (st != kIOReturnSuccess || scsi != 0 || memcmp (probe, ref, 4096) != 0) ok = false;
+    const bool fsrClean = (read32 (gHost.cb, 0x58) & kUfsSmmuFaults) == 0;
+    if (st != kIOReturnSuccess || scsi != 0 || !fsrClean || memcmp (probe, ref, 4096) != 0) ok = false;
   }
   if (!ok && probe) cacheCivac (probe, 4096);
   gUfsCoherent = ok && !gHost.poisoned;
-  gUfsCoherentProbed = gUfsCoherent ? 1 : -1;
+  if (!gUfsCoherent && stage1Enabled) {
+    ufsSmmuRollbackBypass (gHost.smmu, gHost.cb, gUfsSmmuBank);
+    if (gUfsSmmuTable) { gUfsSmmuTable->release (); gUfsSmmuTable = nullptr; }
+  }
+  gUfsCoherentProbed = gUfsCoherent ? 1 : -4;
   dma->release ();
   IOFree (ref, 4096);
 }
@@ -1528,7 +1643,8 @@ static bool hostBringUp (const char **why)
     }
   }
   uint32_t idr1 = read32 (gHost.smmu, 0x24);
-  gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + (report[0] >> 16)) * 4096;
+  gUfsSmmuBank = report[0] >> 16;
+  gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + gUfsSmmuBank) * 4096;
   if (gRootDiagnosticEnabled) {
     gRootDiagnostic.gfsrBefore = read32 (gHost.smmu, 0x48);
     gRootDiagnostic.fsrBefore = read32 (gHost.cb, 0x58);
