@@ -348,7 +348,8 @@ int main()
     reset(); ufs_test_slots(3); assert(ufs_test_rpmb_transfer(1,frame.data(),1)==0 && ufs_test_free_slots()==3);
   }
   {
-    // Coherent data-path mode: keeps UTRD + UCD cache-maintained (non-poisoning) while skipping dataBytes clean/invalidate.
+    // Coherent WB-IS mode: skips UTRD and dataBytes cache maintenance (matches WB-IS SMMU with 32-byte UTRD stride)
+    // while keeping slot.ucd cleaned on issue; non-coherent cached mode maintains UTRD + UCD + data.
     reset();
     assert(ufs_test_read(0,1,4,out.data())==0);
     const unsigned nonCohReadReleases = releases;
@@ -357,16 +358,15 @@ int main()
     const unsigned beforeNop = releases;
     assert(ufs_test_nop()==0);
     assert(releases - beforeNop == 2); // UTRD + UCD
-    // In coherent mode, dataBytes bypasses cacheCivac/cacheInvalidate completely (2 releases for UTRD + UCD only).
     reset();
     ufs_test_set_coherent(1);
     const unsigned beforeCohNop = releases;
     assert(ufs_test_nop()==0);
-    assert(releases - beforeCohNop == 2); // UTRD + UCD maintained
+    assert(releases - beforeCohNop == 1); // UCD only; UTRD uses WB-IS hardware coherency
     const unsigned beforeCohRd = releases;
     dataAcquired = false;
     assert(ufs_test_read(0,1,4,out.data())==0);
-    assert(releases - beforeCohRd == 2 && !dataAcquired); // UTRD + UCD only; dataBytes clean & invalidate skipped!
+    assert(releases - beforeCohRd == 1 && !dataAcquired); // UCD only; UTRD & dataBytes clean/invalidate skipped!
     ufs_test_set_coherent(0);
   }
   puts("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");

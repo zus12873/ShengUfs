@@ -80,10 +80,10 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
 // (no other valid stream maps it, translation off). Any other refusal (a conflicting mapping of our own stream, no free group, unsupported geometry)
 // is final and is reported as the first attempt saw it.
 template <class Read>
-static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Read read)
+static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Read read, unsigned startFromTop = 0)
 {
   enum {kBankAttempts = 8};
-  UfsSmmuPlan first = planUfsSmmuBank(stream, dma, bytes, read, 0);
+  UfsSmmuPlan first = planUfsSmmuBank(stream, dma, bytes, read, startFromTop);
   if (!first.error) return first;
   // "conflicting" is retried too: our own stream may already sit on a lower bank from an earlier run that had to fall back.
   auto retryable = [](const char *e) {
@@ -92,7 +92,7 @@ static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Re
   };
   if (!retryable(first.error)) return first;
   for (unsigned attempt = 1; attempt < kBankAttempts; ++attempt) {
-    UfsSmmuPlan next = planUfsSmmuBank(stream, dma, bytes, read, attempt);
+    UfsSmmuPlan next = planUfsSmmuBank(stream, dma, bytes, read, startFromTop + attempt);
     if (!next.error) return next;
     if (!retryable(next.error)) break;
   }

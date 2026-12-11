@@ -402,13 +402,13 @@ static uintptr_t gExtraSmmu, gExtraCb;
 static unsigned gExtraBank;
 
 static void smmuBypassStream (uint16_t stream, OSSharedPtr<IOMemoryMap> &keep, uint32_t *report,
-                              uint64_t dma, uint64_t bytes)
+                              uint64_t dma, uint64_t bytes, unsigned startFromTop = 0)
 {
   uintptr_t smmu = mapPhys (0x15000000ULL, 0xd0000, keep);
   if (!smmu) {
     panic ("NATIVE_UFS smmu: map failed");
   }
-  UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); });
+  UfsSmmuPlan plan = planUfsSmmu (stream, dma, bytes, [smmu](unsigned offset) { return read32 (smmu, offset); }, startFromTop);
   gRootDiagnostic.smmuId1 = read32 (smmu, 0x24);
   gRootDiagnostic.smmuId2 = read32 (smmu, 0x28);
   gRootDiagnostic.smmuSlot = plan.slot;
@@ -1242,6 +1242,7 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
   if (ok && !(idr0 & (1U << 26))) {
     ok = ufsAtosCheck (cb, 0xd0000000ULL) &&
          ufsAtosCheck (cb, gHost.phys) &&
+         (!gUtrlPhys || ufsAtosCheck (cb, gUtrlPhys)) &&
          ufsAtosCheck (cb, probePhys) &&
          ((read32 (cb, 0x58) & kUfsSmmuFaults) == 0);
   }
@@ -1254,10 +1255,18 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
   return true;
 }
 
-static void probeUfsCoherence (void)
+static bool ufsCoherenceWanted (void)
 {
   uint32_t wanted = 1;
-  if (PE_parse_boot_argn ("native-ufs-coherent", &wanted, sizeof (wanted)) && wanted == 0) {
+  if (PE_parse_boot_argn ("native-ufs-coherent", &wanted, sizeof (wanted)) && wanted == 0) return false;
+  return true;
+}
+
+static uint8_t *gListCached = nullptr;
+static void hostSwitchListToUncached (void);
+static void probeUfsCoherence (void)
+{
+  if (!ufsCoherenceWanted ()) {
     gUfsCoherent = false;
     gUfsCoherentProbed = -2;
     return;
@@ -1284,10 +1293,12 @@ static void probeUfsCoherence (void)
   bool ok = (probe && phys && !(phys & 4095) && segLen >= 4096 && phys < gDmaLimit);
   bool stage1Enabled = false;
   if (ok) {
+    if (gListCached) cacheCivac (gListCached, 4096);
     stage1Enabled = enableUfsStage1Coherent (phys);
     if (!stage1Enabled) {
       gUfsCoherent = false;
       gUfsCoherentProbed = -3;
+      hostSwitchListToUncached ();
       dma->release ();
       IOFree (ref, 4096);
       return;
@@ -1311,9 +1322,12 @@ static void probeUfsCoherence (void)
   }
   if (!ok && probe) cacheCivac (probe, 4096);
   gUfsCoherent = ok && !gHost.poisoned;
-  if (!gUfsCoherent && stage1Enabled) {
-    ufsSmmuRollbackBypass (gHost.cb);
-    if (gUfsSmmuTable) { gUfsSmmuTable->release (); gUfsSmmuTable = nullptr; }
+  if (!gUfsCoherent) {
+    if (stage1Enabled) {
+      ufsSmmuRollbackBypass (gHost.cb);
+      if (gUfsSmmuTable) { gUfsSmmuTable->release (); gUfsSmmuTable = nullptr; }
+    }
+    hostSwitchListToUncached ();
   }
   gUfsCoherentProbed = gUfsCoherent ? 1 : -4;
   dma->release ();
@@ -1382,7 +1396,7 @@ extern "C" int native_ufs_ah8_control (int set, int value)
 // stream's bypass width or 32 bits without 64-bit addressing, mapping) keeps region A's list and entries 0, 2, ...
 static OSSharedPtr<IOMemoryMap> gListMap;
 static IOBufferMemoryDescriptor *gListDma, *gRegionB;
-extern "C" volatile uint32_t native_ufs_list_mode = 0;   // 0 list in region A (entry 2s), 1 own write-combined page, 2 also region B
+extern "C" volatile uint32_t native_ufs_list_mode = 0;   // 0 list in region A (entry 2s), 1 own request-list page, 2 also region B
 static bool hostReachable (uint64_t phys, uint64_t bytes, bool wide)
 {
   if (!wide && phys + bytes > 0x100000000ULL) return false;
@@ -1411,23 +1425,50 @@ static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, IOOptionBits ca
   cacheCivac (*virt, bytes);
   return dma;
 }
+static void hostSwitchListToUncached (void)
+{
+  if (gListUncached || !gListDma || !gListCached) return;
+  cacheCivac (gListCached, 4096);
+  OSSharedPtr<IOMemoryMap> map (gListDma->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
+  uint8_t *listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
+  if (!listVirt) {
+    // Safe fallback if WC remap fails while reverting to SMMU bypass: revert to 64-byte strided region A slots.
+    hostSlotGeometryRegionA (kRegionSlots);
+    hostSlotsInit (kRegionSlots, gHost.lock);
+    native_ufs_slots = gSlotCount;
+    native_ufs_list_mode = 0;
+    return;
+  }
+  gListMap = map;
+  for (unsigned s = 0; s < gSlotCount; ++s) gSlotGeom[s].utrd = listVirt + 32 * s;
+  gListUncached = true;
+  __asm__ volatile ("dsb sy" ::: "memory");
+}
 static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide)
 {
   if (gListDma || regionSlots < 2 || entries < regionSlots) return;
+  // When Stage-1 WB-IS coherence is enabled (default), UTRL MUST remain Normal WB-IS (gListCached)
+  // with no Write-Combine alias: a WC alias creates a mismatched memory attribute with the WB-IS
+  // SMMU mapping so UFS can snoop a stale zero cache line from the kernel's WB linear map.
+  const bool useWc = !ufsCoherenceWanted ();
   uint8_t *cached = nullptr; uint64_t listPhys = 0;
-  IOBufferMemoryDescriptor *list = hostContiguous (4096, kIOMapWriteCombineCache, wide, &cached, &listPhys);
+  IOBufferMemoryDescriptor *list = hostContiguous (4096, useWc ? kIOMapWriteCombineCache : 0, wide, &cached, &listPhys);
   if (!list) return;
-  OSSharedPtr<IOMemoryMap> map (list->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
-  uint8_t *listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
-  if (!listVirt) { list->release (); return; }
-  for (unsigned i = 0; i < 4096; ++i) listVirt[i] = 0;
-  __asm__ volatile ("dsb sy" ::: "memory");
-  gListDma = list; gListMap = map; gUtrlPhys = listPhys;
+  uint8_t *listVirt = cached;
+  if (useWc) {
+    OSSharedPtr<IOMemoryMap> map (list->createMappingInTask (kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache), OSNoRetain);
+    listVirt = map ? reinterpret_cast<uint8_t *> (map->getVirtualAddress ()) : nullptr;
+    if (!listVirt) { list->release (); return; }
+    for (unsigned i = 0; i < 4096; ++i) listVirt[i] = 0;
+    __asm__ volatile ("dsb sy" ::: "memory");
+    gListMap = map;
+  }
+  gListDma = list; gListCached = cached; gUtrlPhys = listPhys;
   for (unsigned e = 0; e < 32; ++e) gEntrySlot[e] = -1;
   for (unsigned s = 0; s < regionSlots; ++s)
     hostSlotGeometry (s, listVirt + 32 * s, s, gHost.virt + ufsSlotUcdOffset (s), gHost.phys + ufsSlotUcdOffset (s),
                       gHost.virt + ufsSlotDataOffset (s), gHost.phys + ufsSlotDataOffset (s));
-  gListUncached = true;
+  gListUncached = useWc;
   unsigned total = regionSlots;
   native_ufs_list_mode = 1;
   uint8_t *b = nullptr; uint64_t bPhys = 0;
@@ -1508,7 +1549,9 @@ static bool hostBringUp (const char **why)
   uint32_t report[3] = { 0, 0, 0 };
   gRootDiagnostic.stage = "SMMU and request list";
   if (!hostStopQueue (why)) return false;
-  smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);
+  // Reserve top context bank (banks - 1) exclusively for SmmuBypass.h shared bypass streams
+  // (TouchProbe, AudioProbe, BluetoothProbe); UFS and Wi-Fi take dedicated Stage-1 banks from banks - 2 downward.
+  smmuBypassStream (0x60, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes, 1);
   gHost.smmu = gHost.smmuMap->getVirtualAddress ();
   // The board's WiFi endpoint (wifi=2 or more) needs a pass-through stream of its own, set up here with the same code and at the same moment as the
   // storage stream: the registers of the stream matching group are not safe to touch from another thread later (a read of the first one never returned).
@@ -1516,7 +1559,7 @@ static bool hostBringUp (const char **why)
   if (PE_parse_boot_argn ("wifi", &wifi, sizeof (wifi)) && wifi >= 2) {
     static OSSharedPtr<IOMemoryMap> extraMap;   // kept: the fault registers are read from it later
     uint32_t extraReport[3] = { 0, 0, 0 };
-    smmuBypassStream (0x1401, extraMap, extraReport, 0x9c900000ULL, 8ULL << 20);
+    smmuBypassStream (0x1401, extraMap, extraReport, 0x9c900000ULL, 8ULL << 20, 1);
     // The endpoint only produces 32-bit addresses and the memory here is above 4 GiB: give its context bank a stage 1 table (4 KiB granule,
     // 32-bit input, L1 -> L2 with 2 MiB blocks) that maps kExtraIova upward onto one contiguous buffer. Own bank only: refused when it is the storage's.
     // Mainline ath12k owns firmware memory, CE, DP refill and monitor rings.
@@ -1739,6 +1782,11 @@ static bool hostBringUp (const char **why)
     if (hostScsi (0, tur, 6, false, 0, 200000, &scsi) == kIOReturnSuccess) {
       gHost.ready = true;
       probeUfsCoherence ();
+      if (gHost.poisoned) {
+        gHost.ready = false;
+        *why = "coherence probe";
+        return false;
+      }
       hostEnableInterrupt ();
       hostConfigureAutoHibern8 ();
       return true;

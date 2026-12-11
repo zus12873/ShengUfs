@@ -12,6 +12,9 @@ struct UfsSlot {
 // cleaned and invalidated by its own line) or on its own write-combined page (no cache maintenance).
 static UfsSlot gSlotGeom[kSlots];
 static bool gListUncached = false;
+// Hardware IO-coherence fast path (migrated from caihong v110): stays false until NativeUfs
+// passes a 3-round read-only LBA 1 silicon proof at bring-up (opt-out: native-ufs-coherent=0).
+static bool gUfsCoherent = false;
 static int8_t gEntrySlot[32] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
                                  -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
 // Doorbell bits of the commands rung and not yet seen complete (read by the completion interrupt), and per slot the completions the
@@ -51,7 +54,8 @@ struct HardwareTransferPort {
   uint32_t doorbell () { seen = hostCompletionCount (slot.index); return (read32 (gHost.hc, 0x58) & slot.bit) ? 1U : 0U; }
   uint32_t interrupt () { return read32 (gHost.hc, 0x20); }
   uint32_t completedOcs () {
-    if (!gListUncached) cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);
+    if (gUfsCoherent) ufsCoherentAcquire ();
+    else if (!gListUncached) cacheInvalidate (reinterpret_cast<const uint8_t *> (reinterpret_cast<uintptr_t> (slot.utrd) & ~uintptr_t (63)), 64);
     return *reinterpret_cast<volatile uint32_t *> (slot.utrd + 8) & 0xff;
   }
   bool expired () { return mach_absolute_time () >= deadline; }
@@ -86,9 +90,6 @@ struct UfsPrd { uint64_t addr; uint32_t bytes; };
 static constexpr unsigned kMaxPrds = (kUcdStride - kPrdtOffset) / 16;
 static constexpr uint32_t kXferMax = 1U << 20, kPrdMax = 256U << 10;
 static bool gZeroCopy = true;
-// Hardware IO-coherence fast path (migrated from caihong v110): stays false until NativeUfs
-// passes a 3-round read-only LBA 1 silicon proof at bring-up (opt-out: native-ufs-coherent=0).
-static bool gUfsCoherent = false;
 // Data commands by path, for the log: straight to or from the caller's pages, or through the slot's data area with a copy.
 static volatile uint64_t gDirectCommands = 0, gStagedCommands = 0;
 // Commands in flight, for the log: when each slot's doorbell rang (0 while the slot has no command out) and the command's opcode (the
@@ -157,7 +158,7 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
     }
     if (sum != dataBytes) return kIOReturnBadArgument;
   }
-  if (!gListUncached) cacheCivac (slot.utrd, 32);
+  if (!gListUncached && !gUfsCoherent) cacheCivac (slot.utrd, 32);
   cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
   if (gUfsCoherent) {
     ufsCoherentRelease ();
@@ -205,11 +206,13 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t dataBytes, uint64_t dea
     }
     return recordTransport (end == UfsTransferEnd::Timeout ? kIOReturnTimeout : kIOReturnIOError, *ocs);
   }
-  cacheInvalidate (slot.ucd, kPrdtOffset);
   if (gUfsCoherent) {
     ufsCoherentAcquire ();
-  } else if (dataBytes && direction != 1) {
-    cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
+  } else {
+    cacheInvalidate (slot.ucd, kPrdtOffset);
+    if (dataBytes && direction != 1) {
+      cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
+    }
   }
   gRootDiagnostic.response = loadBe32 (slot.ucd + kRspOffset);
   return recordTransport (*ocs == 0 ? kIOReturnSuccess : kIOReturnIOError, *ocs);

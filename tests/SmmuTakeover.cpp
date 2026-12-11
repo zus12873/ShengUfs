@@ -114,5 +114,15 @@ int main()
   assert(ufsAhitEncodeMs(1000) == ((3U << 10) | 1000U) && ufsAhitDecodeMs(ufsAhitEncodeMs(1000)) == 1000U);
   assert(ufsAhitEncodeMs(2500) == ufsAhitEncodeMs(1000));
   assert(ufsAhitDecodeMs((6U << 10) | 10U) == 0);
+  // Dedicated Stage-1 bank reservation: startFromTop=1 picks banks-2 and leaves banks-1 free for SmmuBypass.h.
+  reset();
+  {
+    auto p0 = planUfsSmmu(0x60, 0xd0000000ULL, 0x10000, [&](unsigned o) { return r[o/4]; }, 1);
+    assert(!p0.error && p0.bank == 68); // banks=70 -> banks-2 = 68; banks-1 = 69 stays untouched for SmmuBypass.h!
+    r[(0x800 + 4 * p0.slot) / 4] = 0x80000060U;
+    r[(0xc00 + 4 * p0.slot) / 4] = p0.bank;
+    auto p1 = planUfsSmmu(0x1401, 0x9c900000ULL, 8ULL << 20, [&](unsigned o) { return r[o/4]; }, 1);
+    assert(!p1.error && p1.bank == 67); // Wi-Fi falls through to banks-3 = 67; banks-1 = 69 still untouched!
+  }
   puts("PASS: SMMU geometry/conflicts, VA64 high-DMA regression, full-range width limits, ordered configuration, reuse/repair, blocked-write refusal, Stage-1 36-bit WB-IS identity helpers, and UFS AHIT");
 }
