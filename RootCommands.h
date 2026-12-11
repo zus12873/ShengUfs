@@ -157,17 +157,14 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
     }
     if (sum != dataBytes) return kIOReturnBadArgument;
   }
+  if (!gListUncached) cacheCivac (slot.utrd, 32);
+  cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
   if (gUfsCoherent) {
-    if (!gListUncached) cacheCivac (slot.utrd, 32);
     ufsCoherentRelease ();
-  } else {
-    if (!gListUncached) cacheCivac (slot.utrd, 32);
-    cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
-    if (dataBytes) {
-      const void *target = prds ? buffer : slot.data;
-      if (direction == 1) cacheClean (target, dataBytes);
-      else cacheCivac (target, dataBytes);
-    }
+  } else if (dataBytes) {
+    const void *target = prds ? buffer : slot.data;
+    if (direction == 1) cacheClean (target, dataBytes);
+    else cacheCivac (target, dataBytes);
   }
   if (!hostInterruptMode ()) hostWrite (0x20, 1);  // Acknowledge completion only; preserve error evidence. With interrupts the handler does.
   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, deadline);
@@ -208,11 +205,11 @@ static IOReturn hostAwait (const UfsSlot &slot, uint32_t dataBytes, uint64_t dea
     }
     return recordTransport (end == UfsTransferEnd::Timeout ? kIOReturnTimeout : kIOReturnIOError, *ocs);
   }
+  cacheInvalidate (slot.ucd, kPrdtOffset);
   if (gUfsCoherent) {
     ufsCoherentAcquire ();
-  } else {
-    cacheInvalidate (slot.ucd, kPrdtOffset);
-    if (dataBytes && direction != 1) cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
+  } else if (dataBytes && direction != 1) {
+    cacheInvalidate (buffer ? buffer : slot.data, dataBytes);
   }
   gRootDiagnostic.response = loadBe32 (slot.ucd + kRspOffset);
   return recordTransport (*ocs == 0 ? kIOReturnSuccess : kIOReturnIOError, *ocs);

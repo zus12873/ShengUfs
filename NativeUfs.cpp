@@ -1153,9 +1153,9 @@ static uint64_t hostDmaAddress (const void *va)
 }
 extern "C" void native_ufs_set_zero_copy (int on) { gZeroCopy = on != 0; }
 extern "C" void native_ufs_set_spin (uint32_t us) { gSpinUs = us; }
-// Read-only 3-round bidirectional LBA 1 silicon coherence probe (migrated from caihong v110):
-// verifies both controller->CPU snooping (dirty 4 KiB destination page read without dc civac/ivac)
-// and CPU->controller snooping (dirty COMMAND UPIU/PRDT in slot.ucd without dc civac).
+// Read-only 3-round LBA 1 silicon data-path coherence probe (non-poisoning):
+// slot.ucd (<= 192 B) stays cache-maintained so commands always complete cleanly even on
+// non-coherent SMMU bypass; verifies controller->CPU snooping on a dirty 4 KiB page without dc civac/ivac.
 static volatile int32_t gUfsCoherentProbed = 0;   // 0=not run, 1=proven coherent, -1=failed, -2=disabled
 static void probeUfsCoherence (void)
 {
@@ -1188,7 +1188,7 @@ static void probeUfsCoherence (void)
   const uint8_t fills[3] = { 0x5A, 0xA5, 0x3C };
   gUfsCoherent = true;
   for (unsigned r = 0; ok && r < 3; ++r) {
-    // Dirty every 64-byte cache line in CPU L1/L2 without cleaning to DRAM; slot.ucd is also dirty without clean.
+    // Dirty every 64-byte cache line in CPU L1/L2 without cleaning to DRAM; slot.ucd stays cleaned.
     memset (probe, fills[r], 4096);
     ufsCoherentRelease ();
     const UfsPrd prd = { phys, 4096U };
@@ -1200,8 +1200,9 @@ static void probeUfsCoherence (void)
     hostSlotGive (slot, pooled);
     if (st != kIOReturnSuccess || scsi != 0 || memcmp (probe, ref, 4096) != 0) ok = false;
   }
-  gUfsCoherent = ok;
-  gUfsCoherentProbed = ok ? 1 : -1;
+  if (!ok && probe) cacheCivac (probe, 4096);
+  gUfsCoherent = ok && !gHost.poisoned;
+  gUfsCoherentProbed = gUfsCoherent ? 1 : -1;
   dma->release ();
   IOFree (ref, 4096);
 }
