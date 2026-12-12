@@ -369,6 +369,39 @@ int main()
     assert(releases - beforeCohRd == 1 && !dataAcquired); // UCD only; UTRD & dataBytes clean/invalidate skipped!
     ufs_test_set_coherent(0);
   }
+  // Pipelined reads (caihong DirectUfsData): runs of one caller in flight on several slots, issued before any is awaited.
+  {
+    reset();
+    std::array<uint8_t,3*131072> runsOut; runsOut.fill(0);
+    UfsReadRun runs[3]={{1,32,runsOut.data()},{33,32,runsOut.data()+131072},{65,32,runsOut.data()+2*131072}};
+    const uint64_t staged=gStagedCommands;
+    assert(ufs_test_read_runs(0,runs,3)==0 && gStagedCommands-staged==3);
+    for (unsigned k=0;k<3;++k)   // each run came from its own slot's data area: all three were out together
+      assert(std::all_of(runsOut.begin()+k*131072,runsOut.begin()+(k+1)*131072,[k](uint8_t x){return x==uint8_t(0x7b+k);}));
+    assert(ufs_test_free_slots()==kPool);   // every slot given back
+    // Only one slot free: the first run takes it, the others do not wait for slots this caller holds and are read on their own.
+    reset(); runsOut.fill(0);
+    std::vector<int> held; while (__builtin_popcount(ufs_test_free_slots())>1) held.push_back(ufs_test_slot_take());
+    const unsigned freeSlot=unsigned(__builtin_ctz(ufs_test_free_slots()));
+    assert(ufs_test_read_runs(0,runs,3)==0);
+    assert(std::all_of(runsOut.begin(),runsOut.end(),[freeSlot](uint8_t x){return x==uint8_t(0x7b+freeSlot);}));
+    for (int h: held) ufs_test_slot_give(unsigned(h));
+    assert(ufs_test_free_slots()==kPool);
+    // A run too large for one staged command, and a run answered BUSY once, are read again on their own with hostRead4k's retries.
+    reset(Fault::Busy); busyLeft=1; runsOut.fill(0);
+    UfsReadRun busy[2]={{1,32,runsOut.data()},{33,32,runsOut.data()+131072}};
+    assert(ufs_test_read_runs(0,busy,2)==0 && busyLeft==0);
+    assert(runsOut[0]!=0 && runsOut[131072]!=0 && ufs_test_free_slots()==kPool);
+    reset(); std::vector<uint8_t> big(2*131072,0);
+    UfsReadRun large[1]={{1,64,big.data()}};
+    assert(ufs_test_read_runs(0,large,1)==0 && std::all_of(big.begin(),big.end(),[](uint8_t x){return x==0x7b;}));
+    // Bad runs are refused before anything is issued; a quarantined host fails them.
+    reset(); auto before=writes;
+    UfsReadRun bad[1]={{0xffffffffULL,2,runsOut.data()}};
+    assert(ufs_test_read_runs(0,bad,1)==kIOReturnBadArgument && writes==before);
+    reset(Fault::Fatal);
+    assert(ufs_test_read_runs(0,runs,3)!=0 && ufs_test_poisoned());
+  }
   puts("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
   puts("PASS: actual command/queue path; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal and full-width DMA;"
        " RPMB descriptors, frames, unit attention and busy retries, whose failures never quarantine the host but a fatal status"

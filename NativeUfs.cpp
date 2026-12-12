@@ -1930,6 +1930,26 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
   return ok;
 }
 
+// Several runs of the store window read together (RamBlock's long changed runs): each run's 4096-byte blocks relative to the window, as
+// native_ufs_store_read takes them; ShengUfs keeps up to kReadPipe of them in flight (hostReadRuns). Returns 1 when every run was read.
+struct NativeUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
+extern "C" int native_ufs_store_readv (const NativeUfsStoreRun *runs, uint32_t count)
+{
+  if (!gStoreRegionBlocks || !runs || !count || count > 16) return 0;
+  UfsReadRun abs[16];
+  uint32_t total = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const NativeUfsStoreRun &r = runs[i];
+    if (!r.dst || !r.blocks || r.rel >= gStoreRegionBlocks || r.blocks > gStoreRegionBlocks - r.rel) return 0;
+    abs[i] = UfsReadRun{gStoreRegionFirst + r.rel, r.blocks, r.dst};
+    total += r.blocks;
+  }
+  const uint64_t t0 = mach_absolute_time ();
+  const int ok = hostReadRuns (0, abs, count) == kIOReturnSuccess ? 1 : 0;
+  storeAccount (&native_ufs_store_rd_ops, &native_ufs_store_rd_ticks, t0, 'r', total);
+  return ok;
+}
+
 static int storeWrite (uint64_t rel, uint32_t blocks, const void *src, bool fua)
 {
   if (storeMode () != 2 || !gStoreRegionBlocks || !src || !blocks || rel >= gStoreRegionBlocks ||

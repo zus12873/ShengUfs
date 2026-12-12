@@ -551,6 +551,81 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
   return status;
 }
 
+// A pooled slot only when one is free now: never waits, never in a panic. A caller that already holds slots must not queue behind takers
+// that may be waiting for those very slots.
+static bool hostSlotTryTake (UfsSlot *slot, bool *pooled)
+{
+  *pooled = false;
+  if (gHostPanic || gSlotCount < 2) return false;
+  IOLockLock (gSlotLock);
+  if (!gSlotFree) { IOLockUnlock (gSlotLock); return false; }
+  const unsigned index = static_cast<unsigned> (__builtin_ctz (gSlotFree));
+  gSlotFree &= ~(1U << index);
+  const uint32_t busyNow = __atomic_add_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED);
+  if (busyNow > gSlotsPeak) gSlotsPeak = busyNow;
+  IOLockUnlock (gSlotLock);
+  *pooled = true;
+  *slot = ufsSlot (index);
+  return true;
+}
+
+// Several READ(10)s of one caller in flight together (caihong's pipelined DirectUfsData path): up to kReadPipe runs are issued, each on its
+// own slot, before the first is awaited. The first run waits for a slot as hostRead4k does; the others take only slots free now. A run
+// that cannot go this way (larger than one command, no slot free, its issue or completion failed) is read on its own by hostRead4k, with
+// that path's retries. Every run is checked before anything is issued.
+struct UfsReadRun { uint64_t lba; uint32_t blocks; void *dst; };
+static constexpr unsigned kReadPipe = 4;
+static IOReturn hostReadRuns (uint8_t lun, const UfsReadRun *runs, unsigned count)
+{
+  if (!gHost.ready || (count && !runs)) return kIOReturnBadArgument;
+  for (unsigned i = 0; i < count; ++i) {
+    if (!runs[i].dst || !runs[i].blocks || runs[i].lba > 0xffffffffULL - (runs[i].blocks - 1)) return kIOReturnBadArgument;
+  }
+  IOReturn result = kIOReturnSuccess;
+  UfsPrd prd[kMaxPrds];
+  for (unsigned base = 0; base < count; base += kReadPipe) {
+    const unsigned n = count - base < kReadPipe ? count - base : kReadPipe;
+    UfsSlot slot[kReadPipe];
+    bool pooled[kReadPipe] = {}, inFlight[kReadPipe] = {}, zeroCopy[kReadPipe] = {};
+    uint64_t deadline[kReadPipe] = {};
+    uint32_t scsi[kReadPipe] = {};
+    for (unsigned i = 0; i < n; ++i) {
+      const UfsReadRun &r = runs[base + i];
+      if (r.blocks > kXferMax / 4096) continue;
+      const unsigned prds = hostBuildPrds (r.dst, uint64_t (r.blocks) * 4096, prd);
+      if (!prds && r.blocks > kDataMax / 4096) continue;
+      if (i == 0) slot[i] = hostSlotTake (&pooled[i]);
+      else if (!hostSlotTryTake (&slot[i], &pooled[i])) continue;
+      gRootDiagnostic.lba = r.lba;
+      __atomic_fetch_add (prds ? &gDirectCommands : &gStagedCommands, 1, __ATOMIC_RELAXED);
+      const uint8_t cdb[10] = { 0x28, 0, uint8_t (r.lba >> 24), uint8_t (r.lba >> 16), uint8_t (r.lba >> 8), uint8_t (r.lba),
+                                0, uint8_t (r.blocks >> 8), uint8_t (r.blocks), 0 };
+      if (hostScsiIssue (slot[i], lun, cdb, 10, 2, r.blocks * 4096U, 10000000, &deadline[i], &scsi[i], prds ? prd : nullptr, prds,
+                         prds ? r.dst : nullptr) == kIOReturnSuccess) {
+        inFlight[i] = true;
+        zeroCopy[i] = prds != 0;
+      } else {
+        hostSlotGive (slot[i], pooled[i]);
+      }
+    }
+    for (unsigned i = 0; i < n; ++i) {
+      if (!inFlight[i]) continue;
+      const UfsReadRun &r = runs[base + i];
+      const IOReturn status = hostScsiAwait (slot[i], lun, r.blocks * 4096U, deadline[i], &scsi[i], zeroCopy[i] ? r.dst : nullptr, 2);
+      if (status == kIOReturnSuccess && !zeroCopy[i]) memcpy (r.dst, slot[i].data, r.blocks * 4096U);
+      hostSlotGive (slot[i], pooled[i]);
+      if (status != kIOReturnSuccess) inFlight[i] = false;
+    }
+    for (unsigned i = 0; i < n; ++i) {
+      if (inFlight[i]) continue;
+      const UfsReadRun &r = runs[base + i];
+      const IOReturn status = hostRead4k (lun, r.lba, r.blocks, r.dst);
+      if (status != kIOReturnSuccess && result == kIOReturnSuccess) result = status;
+    }
+  }
+  return result;
+}
+
 // ---- Persistent store and log windows ------------------------------------------------------------------------------
 // The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
 // each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the

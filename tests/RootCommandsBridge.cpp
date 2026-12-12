@@ -88,6 +88,7 @@ uint32_t ufs_test_scsi(uint8_t lun,const uint8_t *cdb,unsigned length,bool read,
   return hostScsi(lun,cdb,length,read,bytes,200000,scsi);
 }
 uint32_t ufs_test_read(uint8_t lun,uint64_t lba,uint32_t blocks,void *out) { return hostRead4k(lun,lba,blocks,out); }
+uint32_t ufs_test_read_runs(uint8_t lun,const UfsReadRun *runs,unsigned count) { return hostReadRuns(lun,runs,count); }
 uint32_t ufs_test_store_open(uint64_t first,uint64_t blocks) { return hostStoreOpen(first,blocks) ? 1 : 0; }
 uint32_t ufs_test_log_open(uint64_t first,uint64_t blocks) { return hostLogOpen(first,blocks) ? 1 : 0; }
 uint32_t ufs_test_write(uint8_t lun,uint64_t lba,uint32_t blocks,const void *src) { return hostWrite4k(lun,lba,blocks,src); }
