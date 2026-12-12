@@ -1933,9 +1933,15 @@ extern "C" int native_ufs_store_read (uint64_t rel, uint32_t blocks, void *dst)
 // Several runs of the store window read together (RamBlock's long changed runs): each run's 4096-byte blocks relative to the window, as
 // native_ufs_store_read takes them; ShengUfs keeps up to kReadPipe of them in flight (hostReadRuns). Returns 1 when every run was read.
 struct NativeUfsStoreRun { uint64_t rel; uint32_t blocks; void *dst; };
+// 1: runs in flight together; 0 (kern.unixnu_ufs_readv): one after another, as native_ufs_store_read reads them.
+extern "C" volatile uint32_t native_ufs_readv_enabled = 1;
 extern "C" int native_ufs_store_readv (const NativeUfsStoreRun *runs, uint32_t count)
 {
   if (!gStoreRegionBlocks || !runs || !count || count > 16) return 0;
+  if (!__atomic_load_n (&native_ufs_readv_enabled, __ATOMIC_ACQUIRE)) {
+    for (uint32_t i = 0; i < count; ++i) if (!native_ufs_store_read (runs[i].rel, runs[i].blocks, runs[i].dst)) return 0;
+    return 1;
+  }
   UfsReadRun abs[16];
   uint32_t total = 0;
   for (uint32_t i = 0; i < count; ++i) {
