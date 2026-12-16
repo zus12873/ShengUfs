@@ -3,7 +3,8 @@
 struct UfsSmmuPlan {
   unsigned slot = 0xffffffffU, bank = 0, pages = 0;
   uint32_t smr = 0, s2cr = 0;
-  bool reuse = false;
+  bool reuse = false;   // the stream already sits on this bank, a clean bypass: keep it
+  bool move = false;    // the stream's own entry is valid: set the bank up afresh, then point the entry at it
   const char *error = nullptr;
 };
 // ARM IHI 0062D.c sections 1.6 and 3.7: VA64=0 still rejects inputs above
@@ -18,8 +19,9 @@ static unsigned ufsSmmuAddressBits(unsigned code)
   }
 }
 // One attempt with a given context bank (counted from the top). The caller falls back to lower banks when this one is held by another stream.
+// `movable`: with a nonzero count, our stream's own entry may be taken off any of that many banks at the top, or its bank be reset.
 template <class Read>
-static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes, Read read, unsigned bankFromTop)
+static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes, Read read, unsigned bankFromTop, unsigned movable = 0)
 {
   UfsSmmuPlan p;
   uint32_t idr0 = read(0x20), idr2 = read(0x28);
@@ -47,28 +49,33 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
   for (unsigned i = 0; i < count; ++i) {
     uint32_t smr = read(0x800 + 4 * i);
     if (!(smr & 0x80000000U)) {
-      if (!p.reuse) p.slot = i;
+      if (!p.reuse && !p.move) p.slot = i;
       continue;
     }
     uint32_t s2cr = read(0xc00 + 4 * i);
     uint32_t mask = (smr >> 16) & 0x7fff;
     bool match = ((smr ^ stream) & 0xffff & ~mask) == 0;
-    bool ourBank = ((s2cr >> 16) & 3) == 0 && (s2cr & 255) == p.bank;
+    bool translates = ((s2cr >> 16) & 3) == 0;
+    bool ourBank = translates && (s2cr & 255) == p.bank;
+    bool canMove = translates && (s2cr & 255) < banks && (s2cr & 255) + movable >= banks;
     if (match) {
       ++matches;
-      if (matches > 1 || mask || !ourBank) {
+      if (matches > 1 || mask || (!ourBank && !canMove)) {
         p.slot = i; p.smr = smr; p.s2cr = s2cr;
         p.error = "conflicting UFS stream mapping"; return p;
       }
-      p.reuse = true; p.slot = i;
+      p.reuse = ourBank; p.move = !ourBank; p.slot = i;
     } else if (ourBank) {
       p.slot = i; p.smr = smr; p.s2cr = s2cr;
       p.error = "reserved context bank already used"; return p;
     }
   }
   uint32_t sctlr = read((p.pages + p.bank) * 4096);
-  if ((sctlr & 1) || (p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 ||
-                                (read(0x1800 + 4 * p.bank) & ~1U)))) {
+  const bool leftover = p.reuse && (sctlr || read(0x1000 + 4 * p.bank) != 0x10000 || (read(0x1800 + 4 * p.bank) & ~1U));
+  if (leftover && movable) {
+    // Stage 1 of an earlier run on a bank that only our stream uses (checked above): reset it.
+    p.reuse = false; p.move = true;
+  } else if ((sctlr & 1) || leftover) {
     p.error = "reserved context bank not bypass"; return p;
   }
   if (p.slot == 0xffffffffU) p.error = "no free stream-match group";
@@ -77,8 +84,10 @@ static UfsSmmuPlan planUfsSmmuBank(uint16_t stream, uint64_t dma, uint64_t bytes
 
 // The UFS stream's context bank: the top bank first. A stream mapping left behind by an earlier run (or by another OS that used the SMMU before a
 // warm reset) can still point another stream at that bank; rather than refuse to boot, the next banks down are tried, each held to the same checks
-// (no other valid stream maps it, translation off). Any other refusal (a conflicting mapping of our own stream, no free group, unsupported geometry)
-// is final and is reported as the first attempt saw it.
+// (no other valid stream maps it, translation off). When none will do and a dedicated bank was asked for (startFromTop), the banks are gone through
+// once more and our own stream's entry may be moved: a warm reset leaves it on the bank an earlier run took, which that search skips or refuses.
+// Only an unmasked single entry on a bank this search hands out, or on one above it, moves. Any other refusal (a mapping of our stream elsewhere, no
+// free group, unsupported geometry) is final and is reported as the first attempt saw it.
 template <class Read>
 static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Read read, unsigned startFromTop = 0)
 {
@@ -96,12 +105,18 @@ static UfsSmmuPlan planUfsSmmu(uint16_t stream, uint64_t dma, uint64_t bytes, Re
     if (!next.error) return next;
     if (!retryable(next.error)) break;
   }
+  for (unsigned attempt = 0; startFromTop && attempt < kBankAttempts; ++attempt) {
+    UfsSmmuPlan next = planUfsSmmuBank(stream, dma, bytes, read, startFromTop + attempt, startFromTop + kBankAttempts);
+    if (!next.error) return next;
+    if (!retryable(next.error)) break;
+  }
   return first;
 }
 
 // The caller must first quiesce the UFS queue. The planner refuses other
-// streams sharing this bank and enabled translation; no live context is
-// disabled here. Write callbacks must complete an MMIO barrier before return.
+// streams sharing this bank and enabled translation; the only context disabled
+// here is one that our stopped stream alone used (a moved plan). Write callbacks
+// must complete an MMIO barrier before return.
 template <class Read, class Write>
 static const char *configureUfsSmmu(const UfsSmmuPlan &p, uint16_t stream, Read read, Write write)
 {
@@ -118,7 +133,7 @@ static const char *configureUfsSmmu(const UfsSmmuPlan &p, uint16_t stream, Read 
   if (!p.reuse) {
     write(0xc00 + 4 * p.slot, p.bank);
     if (read(0xc00 + 4 * p.slot) != p.bank) return "SMMU stream context readback";
-    write(0x800 + 4 * p.slot, 0x80000000U | stream);
+    if (!p.move) write(0x800 + 4 * p.slot, 0x80000000U | stream);
   }
   if (read(0x800 + 4 * p.slot) != (0x80000000U | stream) ||
       read(0xc00 + 4 * p.slot) != p.bank)

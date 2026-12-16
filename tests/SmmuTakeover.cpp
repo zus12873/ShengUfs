@@ -124,5 +124,41 @@ int main()
     auto p1 = planUfsSmmu(0x1401, 0x9c900000ULL, 8ULL << 20, [&](unsigned o) { return r[o/4]; }, 1);
     assert(!p1.error && p1.bank == 67); // Wi-Fi falls through to banks-3 = 67; banks-1 = 69 still untouched!
   }
+  // A warm reset can leave our own stream on a bank an earlier run of this driver used. The dedicated search (startFromTop=1) moves the
+  // stream, with its queue stopped, instead of refusing to boot; each result must also go through the ordered configuration.
+  {
+    auto leave=[&](unsigned group,unsigned stream,unsigned bank,uint32_t sctlr) {
+      r[(0x800+4*group)/4]=0x80000000U|stream; r[(0xc00+4*group)/4]=bank;
+      r[(0x1000+4*bank)/4]=0x10000; r[(0x1800+4*bank)/4]=1; r[(128+bank)*4096/4]=sctlr;
+    };
+    auto rd=[&](unsigned at){return r.at(at/4);};
+    auto dedicated=[&]{return planUfsSmmu(0x60,0x8cb5e9000ULL,0x22000,rd,1);};
+    auto settles=[&](unsigned group,unsigned bank) {
+      const UfsSmmuPlan m=dedicated();
+      if (m.error || m.slot!=group || m.bank!=bank) return false;
+      bool ordered=true;
+      const char *e=configureUfsSmmu(m,0x60,rd,[&](unsigned at,uint32_t v){
+        // The stream reaches the bank only once the bank is a 64-bit bypass.
+        if (at==0xc00+4*group) ordered=rd(0x1800+4*bank)==1 && rd(0x1000+4*bank)==0x10000 && rd((128+bank)*4096)==0;
+        r.at(at/4)=v;
+      });
+      return !e && ordered && rd(0x800+4*group)==0x80000060U && rd(0xc00+4*group)==bank && rd((128+bank)*4096)==0;
+    };
+    reset(); leave(5,0x60,69,0); assert(settles(5,68));        // the top bank, from a run that searched from the top
+    assert(rd((128+69)*4096)==0 && rd(0x1000+4*69)==0x10000);  // which is left as it was, for the shared bypass streams
+    reset(); leave(5,0x60,69,0); leave(6,0x1c00,69,0); assert(settles(5,68));   // shared with another stream: that one stays
+    assert(rd(0xc00+4*6)==69);
+    reset(); leave(5,0x60,68,0x61); assert(settles(5,68));     // our own bank with stage 1 still on: reset
+    reset(); leave(5,0x60,66,0x61); assert(settles(5,68));     // a lower bank of ours
+    reset(); leave(5,0x60,69,0); leave(6,0x61,68,0); assert(settles(5,67));     // the dedicated bank is taken: the next one
+    reset(); leave(5,0x60,68,0); assert(dedicated().reuse);    // nothing to move: reused as before
+    // Still refused: a bank outside the range this driver hands out (firmware or another OS), a masked or a double mapping.
+    reset(); leave(5,0x60,1,0); assert(dedicated().error);
+    reset(); leave(5,0x60,69,0); r[(0x800+4*5)/4]|=1U<<16; assert(dedicated().error);
+    reset(); leave(5,0x60,69,0); leave(6,0x60,69,0); assert(dedicated().error);
+    // A bank of another stream that translates is never reset.
+    reset(); leave(5,0x60,69,0); for (unsigned k=0;k<8;++k) leave(10+k,0x100+k,68-k,1); assert(dedicated().error);
+    for (unsigned k=0;k<8;++k) assert(rd((128+68-k)*4096)==1);
+  }
   puts("PASS: SMMU geometry/conflicts, VA64 high-DMA regression, full-range width limits, ordered configuration, reuse/repair, blocked-write refusal, Stage-1 36-bit WB-IS identity helpers, and UFS AHIT");
 }
