@@ -31,10 +31,20 @@ into the kernel. On sheng it serves the iPadOS 27.0.1 (24A446) root and Data.
 
 ## Command path
 
+Bring-up tries to prove that the controller snoops the CPU caches: with stage 1
+on (write-back, inner shareable) it reads LBA 1 three times into a page whose
+cache lines are dirty, with no maintenance of that page. When the data comes
+through, commands and data go without cache maintenance from then on. When it
+does not, or a probe command fails, the queue is stopped, the SMMU goes back to
+bypass, the request list moves to an uncached page, and a NOP and a second read
+of the same block must succeed before the root is mounted. `native-ufs-coherent=0`
+skips the proof. Cold boots without another OS before this one can take this
+path.
+
 Up to 32 commands run at once, one per command slot. The request list sits on
-a write-combined page of its own, so slot s uses list entry s; without that page
-16 slots use the even entries of the DMA region, so no two entries share a cache
-line on this non-coherent stream. Region A holds slots 0 to 15 (slot 0 keeps the
+a page of its own, so slot s uses list entry s: cached while the controller
+snoops, write-combined otherwise. Without that page 16 slots use the even
+entries of the DMA region, so no two entries share a cache line. Region A holds slots 0 to 15 (slot 0 keeps the
 original layout), region B slots 16 to 31. The last slot serves the panic path;
 a full pool hands a freed slot to its oldest waiter.
 

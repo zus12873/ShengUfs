@@ -56,11 +56,11 @@ static bool hostInterruptMode() { return false; }
 static void hostWaitCompletion(unsigned, uint32_t, uint64_t) { IODelay(2); }
 static void hostWaitDone(uint64_t) {}
 static uint64_t hostDmaAddress(const void *) { return 0; }   // no zero copy in the host model
+#include "../RootQueue.h"
 #include "../RootCommands.h"
 // NativeUfs.cpp is the only caller of the descriptor and RPMB pass-through hooks; refer to them so the model builds with -Werror.
 [[maybe_unused]] static constexpr auto kQueryReadDescHook = &hostQueryReadDesc;
 [[maybe_unused]] static constexpr auto kRpmbScsiHook = &hostRpmbScsi;
-#include "../RootQueue.h"
 extern "C" {
 void ufs_test_reset(Callback cb, uint64_t physical) {
   callback=cb; memset(memory,0,sizeof(memory));
@@ -83,6 +83,8 @@ uint8_t *ufs_test_memory() { return memory; }
 bool ufs_test_poisoned() { return gHost.poisoned; }
 bool ufs_test_stop_queue() { const char *why=nullptr; return hostStopQueue(&why); }
 bool ufs_test_start_queue() { const char *why=nullptr; return hostStartQueue(&why); }
+bool ufs_test_probe_snoop(uint8_t *page,uint64_t phys,const uint8_t *ref) { return hostProbeSnoop(page,phys,ref,[]{return false;}); }
+uint32_t ufs_test_issued() { return gOutstanding; }
 uint32_t ufs_test_query(uint8_t op,uint8_t idn,uint32_t *value) { return hostQueryRead(op,idn,value); }
 uint32_t ufs_test_scsi(uint8_t lun,const uint8_t *cdb,unsigned length,bool read,uint32_t bytes,uint32_t *scsi) {
   return hostScsi(lun,cdb,length,read,bytes,200000,scsi);
@@ -98,5 +100,8 @@ uint32_t ufs_test_rpmb_transfer(int toDevice,void *buf,uint32_t frames) { return
 uint32_t ufs_test_nop() {
   return hostNop();
 }
+}
+template <class Swap> bool ufs_test_restart_queue(Swap swap) { const char *why=nullptr; const bool ok=hostRestartQueue(&why,swap); return ok && !why; }
+extern "C" {
 int ufs_test_report(char *out,size_t size) { return formatUfsRootDiagnostics(out,size,gRootDiagnostic,"host harness"); }
 }

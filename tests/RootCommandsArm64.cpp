@@ -53,8 +53,8 @@ static void hostWaitCompletion(unsigned, uint32_t, uint64_t) { IODelay(2); }
 static void hostWaitDone(uint64_t) {}
 // Zero copy: the guest's cached identity map covers 0x40000000..0x48000000.
 static uint64_t hostDmaAddress(const void *va) { const uint64_t a=reinterpret_cast<uintptr_t>(va); return a>=0x40000000ULL && a<0x48000000ULL ? a : 0; }
-#include "../RootCommands.h"
 #include "../RootQueue.h"
+#include "../RootCommands.h"
 
 static void puts(const char *s) {
   for (;*s;++s) *reinterpret_cast<volatile uint32_t *>(0x09000000)=*s;
