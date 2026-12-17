@@ -337,9 +337,10 @@ static void dpuEnable (uintptr_t smmu, uintptr_t cb, uint32_t bank, uint32_t old
 {
   (void) smmu;
   const size_t bytes = (2 + kDpuSlots * kDpuSlotTables) * 4096;
+  const size_t allocBytes = round_page (bytes);
   IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone), bytes, 4096);
+    static_cast<IOOptionBits> (kIOMemoryMapperNone), allocBytes, PAGE_SIZE);
   gDpuLock = IOLockAlloc ();
   if (!tables || !gDpuLock) {native_ufs_dpu_state = 0xdead0002U; return;}
   uint64_t *l1 = static_cast<uint64_t *> (tables->getBytesNoCopy ()), *l2 = l1 + 512;
@@ -1200,7 +1201,7 @@ static bool enableUfsStage1Coherent (uint64_t probePhys)
   if (!ufsSmmuSupports36BitStage1 (idr0, idr2, &tcr2)) return false;
   IOBufferMemoryDescriptor *tbl = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone), 4096, 4096);
+    static_cast<IOOptionBits> (kIOMemoryMapperNone), PAGE_SIZE, PAGE_SIZE);
   if (!tbl) return false;
   uint64_t *l1 = static_cast<uint64_t *> (tbl->getBytesNoCopy ());
   IOByteCount segLen = 0;
@@ -1287,7 +1288,7 @@ static bool probeUfsCoherence (unsigned regionSlots, unsigned entries, bool wide
   }
   IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone), 4096, 4096);
+    static_cast<IOOptionBits> (kIOMemoryMapperNone), PAGE_SIZE, PAGE_SIZE);
   uint8_t *probe = dma ? static_cast<uint8_t *> (dma->getBytesNoCopy ()) : nullptr;
   IOByteCount segLen = 0;
   const uint64_t phys = dma ? dma->getPhysicalSegment (0, &segLen, kIOMemoryMapperNone) : 0;
@@ -1405,19 +1406,20 @@ static bool hostReachable (uint64_t phys, uint64_t bytes, bool wide)
 }
 static IOBufferMemoryDescriptor *hostContiguous (uint32_t bytes, IOOptionBits cache, bool wide, uint8_t **virt, uint64_t *phys)
 {
+  const size_t allocBytes = round_page (static_cast<vm_size_t> (bytes));
   IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
     kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-    static_cast<IOOptionBits> (kIOMemoryMapperNone) | cache, bytes, 4096);
+    static_cast<IOOptionBits> (kIOMemoryMapperNone) | cache, allocBytes, PAGE_SIZE);
   if (!dma) return nullptr;
   IOByteCount contiguous = 0;
   *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());
   *phys = dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);
-  if (!*virt || !*phys || (*phys & 4095) || contiguous < bytes || !hostReachable (*phys, bytes, wide)) {
+  if (!*virt || !*phys || (*phys & PAGE_MASK) || contiguous < allocBytes || !hostReachable (*phys, allocBytes, wide)) {
     dma->release ();
     return nullptr;
   }
-  bzero (*virt, bytes);
-  cacheCivac (*virt, bytes);
+  bzero (*virt, allocBytes);
+  cacheCivac (*virt, allocBytes);
   return dma;
 }
 static void hostSlotsUpgrade (unsigned regionSlots, unsigned entries, bool wide, bool useWc)
@@ -1511,18 +1513,19 @@ static bool hostBringUp (const char **why)
   const unsigned counts[3] = { kRegionSlots, 8, 1 };
   for (unsigned attempt = 0; attempt < 3 && !gHost.virt; ++attempt) {
     const uint32_t bytes = sizes[attempt];
+    const size_t allocBytes = round_page (static_cast<vm_size_t> (bytes));
     if (counts[attempt] > slots && counts[attempt] > 1) continue;
     IOBufferMemoryDescriptor *dma = IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
       static_cast<IOOptionBits> (kIOMemoryMapperNone),
-      bytes, 4096);
+      allocBytes, PAGE_SIZE);
     if (!dma) continue;
     uint8_t *virt = static_cast<uint8_t *> (dma->getBytesNoCopy ());
     IOByteCount contiguous = 0;
     uint64_t phys = dma->getPhysicalSegment (0, &contiguous, kIOMemoryMapperNone);
     gRootDiagnostic.dma = phys;
     gRootDiagnostic.contiguous = contiguous;
-    if (!virt || !phys || (phys & 4095) || contiguous < bytes || (!wide && phys + bytes > 0x100000000ULL)) {
+    if (!virt || !phys || (phys & PAGE_MASK) || contiguous < allocBytes || (!wide && phys + allocBytes > 0x100000000ULL)) {
       dma->release ();
       continue;
     }
@@ -1576,7 +1579,7 @@ static bool hostBringUp (const char **why)
     }
     IOBufferMemoryDescriptor *tables = IOBufferMemoryDescriptor::inTaskWithOptions (
       kernel_task, static_cast<IOOptionBits> (kIODirectionInOut) | static_cast<IOOptionBits> (kIOMemoryPhysicallyContiguous) |
-      static_cast<IOOptionBits> (kIOMemoryMapperNone), 8192, 4096);
+      static_cast<IOOptionBits> (kIOMemoryMapperNone), round_page (static_cast<vm_size_t> (8192)), PAGE_SIZE);
     // XNU splits IOBufferMemoryDescriptor into <= MAX_UPL_SIZE_BYTES (64 MiB) ioPLBlock UPLs,
     // so a single getPhysicalSegment(0, &segLen, kIOMemoryMapperNone) caps segLen at 64 MiB even
     // when the entire allocation is physically contiguous. Walk every segment up to allocBytes
@@ -2664,11 +2667,11 @@ bool NativeUfsBlock::configureVerification ()
   }
   gRootDiagnostic.stage = "policy storage";
   vm_size_t tableBytes = round_page (static_cast<vm_size_t> (manifestBytes));
-  if (tableBytes < manifestBytes || tableBytes > UINT64_MAX - 4096) {
+  if (tableBytes < manifestBytes || tableBytes > UINT64_MAX - PAGE_SIZE) {
     gRootDiagnostic.stage = "policy size overflow";
     return false;
   }
-  verifiedStorageBytes = tableBytes + 4096;
+  verifiedStorageBytes = tableBytes + PAGE_SIZE;
   gRootDiagnostic.stage = "policy allocation";
   if (kmem_alloc (kernel_map, &verifiedStorage, verifiedStorageBytes,
                   static_cast<kma_flags_t> (KMA_KOBJECT | KMA_DATA), VM_KERN_MEMORY_SECURITY) != KERN_SUCCESS) {
