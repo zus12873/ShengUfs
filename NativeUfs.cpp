@@ -313,7 +313,9 @@ extern "C" volatile uint32_t native_ufs_dpu_smmu[24];
 extern "C" volatile uint32_t native_ufs_dpu_state;
 extern "C" volatile uint32_t native_ufs_dpu_check[8];
 // The display bank's stage 1 table: L1, then L2 for the first GiB, then kDpuSlots * kDpuSlotTables L3 tables (one per 2 MiB of a slot).
-constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 4, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
+// Slots 0..3 serve the internal DSI display; slots 4..7 serve the external USB-C DP display (0x18000000..0x1fffffff).
+constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 8, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
+static_assert ((kDpuWindow >> 21) + kDpuSlots * kDpuSlotTables <= 512, "DPU L2 window must stay inside first GiB");
 static uint64_t *gDpuTables;
 static uintptr_t gDpuCb;
 static IOLock *gDpuLock;
